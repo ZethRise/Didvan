@@ -69,7 +69,7 @@ Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prom
 Installs the latest prebuilt Linux `amd64` / `arm64` release binaries for both **Didvan** and **[Zurvan Core](https://github.com/ZethRise/Zurvan)** without compiling anything on your server. It automatically picks a random unused port (`10000–60000`), generates a random secret path and 32-byte `DIDVAN_MASTER_KEY`, creates a local SuperAdmin username and password on the server, installs the `didvan` CLI into `/usr/local/bin/didvan`, and starts `didvan.service`:
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh)
+curl -fsSL https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh | sudo bash
 ```
 
 ### `didvan` CLI

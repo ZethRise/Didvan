@@ -26,7 +26,7 @@ fail() {
 }
 
 if [ "$(id -u)" -ne 0 ]; then
-  fail "Please run this installer as root (sudo bash <(curl -fsSL ...))"
+  fail "Please run this installer as root (curl -fsSL ... | sudo bash)"
 fi
 
 if [ "$(uname -s)" != "Linux" ]; then
@@ -43,6 +43,90 @@ esac
 for dep in curl tar; do
   command -v "$dep" >/dev/null 2>&1 || fail "Missing required tool: $dep"
 done
+
+detect_github_token() {
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    echo "$GITHUB_TOKEN"
+    return 0
+  fi
+  if [ -n "${GH_TOKEN:-}" ]; then
+    echo "$GH_TOKEN"
+    return 0
+  fi
+  local cred_files=("$HOME/.git-credentials")
+  if [ -n "${SUDO_USER:-}" ]; then
+    local sudo_home
+    sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "$sudo_home" ]; then
+      cred_files+=("$sudo_home/.git-credentials")
+    fi
+  fi
+  for f in "${cred_files[@]}"; do
+    if [ -f "$f" ]; then
+      local line tok
+      line="$(grep -E 'github\.com' "$f" | head -n 1 || true)"
+      if [ -n "$line" ]; then
+        tok="$(printf '%s' "$line" | sed -E 's|^https?://[^:]+:([^@]+)@github\.com.*|\1|')"
+        if [ -n "$tok" ] && [ "$tok" != "$line" ]; then
+          echo "$tok"
+          return 0
+        fi
+      fi
+    fi
+  done
+  echo ""
+}
+
+GH_AUTH_TOKEN="$(detect_github_token)"
+
+download_release_asset() {
+  local repo="$1"
+  local asset_name="$2"
+  local out_file="$3"
+
+  if [ -n "$GH_AUTH_TOKEN" ]; then
+    local api_json asset_id
+    api_json="$(curl -fsSL \
+      -H "Authorization: Bearer ${GH_AUTH_TOKEN}" \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null || true)"
+    if [ -z "$api_json" ]; then
+      api_json="$(curl -fsSL \
+        -H "Authorization: Bearer ${GH_AUTH_TOKEN}" \
+        -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/${repo}/releases?per_page=1" 2>/dev/null || true)"
+    fi
+    asset_id="$(printf '%s' "$api_json" | tr ',' '\n' | awk -v name="\"name\":\"${asset_name}\"" '
+      /"id":[0-9]+/ { id=$0; sub(/.*"id":/, "", id); sub(/[^0-9].*/, "", id) }
+      index($0, name) > 0 { print id; exit }
+    ' || true)"
+    if [ -z "$asset_id" ] && command -v python3 >/dev/null 2>&1; then
+      asset_id="$(printf '%s' "$api_json" | python3 -c '
+import json, sys
+target = sys.argv[1]
+data = json.load(sys.stdin)
+rel = data[0] if isinstance(data, list) and data else data
+for a in rel.get("assets", []):
+    if a.get("name") == target:
+        print(a["id"])
+        break
+' "$asset_name" 2>/dev/null || true)"
+    fi
+    if [ -n "$asset_id" ]; then
+      curl -fL --progress-bar \
+        -H "Authorization: Bearer ${GH_AUTH_TOKEN}" \
+        -H "Accept: application/octet-stream" \
+        "https://api.github.com/repos/${repo}/releases/assets/${asset_id}" \
+        -o "$out_file" \
+        || fail "Failed to download ${asset_name} from ${repo} via GitHub API."
+      return 0
+    fi
+  fi
+
+  local public_url="https://github.com/${repo}/releases/latest/download/${asset_name}"
+  curl -fL --progress-bar "$public_url" -o "$out_file" \
+    || fail "Failed to download ${public_url}. If ${repo} is private, export GITHUB_TOKEN or store credentials in ~/.git-credentials and ensure a release is published."
+}
 
 rand_hex() {
   local bytes="$1"
@@ -91,16 +175,12 @@ mkdir -p "$DATA_DIR" "$CONFIG_DIR" "$ZURVAN_DIR"
 
 DIDVAN_ASSET="didvan-linux-${ARCH}.tar.gz"
 ZURVAN_ASSET="zurvan-linux-${ARCH}.tar.gz"
-DIDVAN_URL="https://github.com/${DIDVAN_REPO}/releases/latest/download/${DIDVAN_ASSET}"
-ZURVAN_URL="https://github.com/${ZURVAN_REPO}/releases/latest/download/${ZURVAN_ASSET}"
 
 info "Downloading Didvan latest release (${DIDVAN_ASSET})..."
-curl -fL --progress-bar "$DIDVAN_URL" -o "${TMP_DIR}/${DIDVAN_ASSET}" \
-  || fail "Failed to download ${DIDVAN_URL}. Ensure a published release exists."
+download_release_asset "$DIDVAN_REPO" "$DIDVAN_ASSET" "${TMP_DIR}/${DIDVAN_ASSET}"
 
 info "Downloading Zurvan Core latest release (${ZURVAN_ASSET})..."
-curl -fL --progress-bar "$ZURVAN_URL" -o "${TMP_DIR}/${ZURVAN_ASSET}" \
-  || fail "Failed to download ${ZURVAN_URL}. Ensure a published release exists."
+download_release_asset "$ZURVAN_REPO" "$ZURVAN_ASSET" "${TMP_DIR}/${ZURVAN_ASSET}"
 
 mkdir -p "${TMP_DIR}/didvan" "${TMP_DIR}/zurvan"
 tar -xzf "${TMP_DIR}/${DIDVAN_ASSET}" -C "${TMP_DIR}/didvan"
