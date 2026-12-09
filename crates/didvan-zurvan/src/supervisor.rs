@@ -91,6 +91,7 @@ impl ZurvanSupervisor {
                         || format!("zurvan exited with {status}"),
                         |msg| format!("zurvan exited with {status}: {msg}"),
                     );
+                warn!(status = %status, detail = %detail, "zurvan core exited unexpectedly");
                 guard.last_error = Some(detail);
             }
         }

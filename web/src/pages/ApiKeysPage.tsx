@@ -8,7 +8,7 @@ import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primiti
 import { AppSelect } from "@/components/ui/select";
 import { systemApi } from "@/lib/api";
 import { SPRING_TACTILE, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
-import { formatLabel } from "@/lib/utils";
+import { copyToClipboard, formatLabel } from "@/lib/utils";
 
 export function ApiKeysPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -36,12 +36,12 @@ export function ApiKeysPage() {
   };
 
   const copySnippet = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedSnippet(id);
       toast.success("Copied to clipboard");
       setTimeout(() => setCopiedSnippet(null), 1500);
-    } catch {
+    } else {
       toast.error("Clipboard unavailable");
     }
   };

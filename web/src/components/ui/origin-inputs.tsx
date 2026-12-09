@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { EASE_OUT, SPRING_TACTILE } from "@/lib/motion";
-import { cn } from "@/lib/utils";
+import { cn, copyToClipboard } from "@/lib/utils";
 
 export function CopyableField({
   label,
@@ -17,12 +17,12 @@ export function CopyableField({
   const [copied, setCopied] = useState(false);
 
   const onCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       setCopied(true);
       toast.success(`Copied ${label}`);
       setTimeout(() => setCopied(false), 1600);
-    } catch {
+    } else {
       toast.error("Clipboard write failed");
     }
   };

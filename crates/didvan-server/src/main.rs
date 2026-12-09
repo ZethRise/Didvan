@@ -12,6 +12,7 @@ use didvan_server::accounting::spawn_accounting_task;
 use didvan_server::auth::password;
 use didvan_server::build_router;
 use didvan_server::routes::system::spawn_backup_scheduler;
+use didvan_server::routes::zurvan::ensure_zurvan_config;
 use didvan_server::state::AppState;
 use didvan_server::telemetry::{EventBus, spawn_telemetry_tasks};
 
@@ -122,14 +123,8 @@ async fn main() {
     spawn_telemetry_tasks(events.clone(), zurvan.clone(), log_rx);
     spawn_accounting_task(db.clone(), zurvan.clone(), events.clone());
 
-    let zurvan_autostart = zurvan.clone();
-    tokio::spawn(async move {
-        if let Err(err) = zurvan_autostart.supervisor.start().await {
-            warn!(error = %err, "zurvan core auto-start failed");
-        } else {
-            info!("zurvan core auto-started");
-        }
-    });
+    let zurvan_shutdown = zurvan.clone();
+    spawn_zurvan_autostart(zurvan.clone());
 
     let state = AppState::new(
         db.clone(),
@@ -161,9 +156,27 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     {
+        let _ = zurvan_shutdown.supervisor.stop().await;
         error!(error = %err, "server error");
         std::process::exit(1);
     }
+    let _ = zurvan_shutdown.supervisor.stop().await;
+}
+
+fn spawn_zurvan_autostart(zurvan: ZurvanBridge) {
+    tokio::spawn(async move {
+        if let Err(err) =
+            ensure_zurvan_config(zurvan.supervisor.config_path(), zurvan.api.base_url()).await
+        {
+            warn!(error = %err, "failed to bootstrap zurvan config before auto-start");
+            return;
+        }
+        if let Err(err) = zurvan.supervisor.start().await {
+            warn!(error = %err, "zurvan core auto-start failed");
+        } else {
+            info!("zurvan core auto-started");
+        }
+    });
 }
 
 async fn shutdown_signal() {

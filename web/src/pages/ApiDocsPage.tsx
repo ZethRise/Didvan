@@ -6,6 +6,7 @@ import { Badge, Button, Card, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
 import { getCsrfToken } from "@/lib/api";
 import { EASE_OUT, SPRING_RAIL, SPRING_TACTILE } from "@/lib/motion";
+import { copyToClipboard } from "@/lib/utils";
 
 interface ParamRow {
   field: string;
@@ -369,12 +370,12 @@ function EndpointBlock({
           : ep.response;
 
   const onCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
+    const ok = await copyToClipboard(code);
+    if (ok) {
       setCopied(true);
       toast.success("Code copied");
       setTimeout(() => setCopied(false), 1500);
-    } catch {
+    } else {
       toast.error("Copy failed");
     }
   };
@@ -553,11 +554,11 @@ function EndpointBlock({
                       whileTap={{ scale: 0.92 }}
                       transition={SPRING_TACTILE}
                       onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(liveResult.body);
+                        const ok = await copyToClipboard(liveResult.body);
+                        if (ok) {
                           setCopiedRes(true);
                           setTimeout(() => setCopiedRes(false), 1500);
-                        } catch {
+                        } else {
                           toast.error("Copy failed");
                         }
                       }}

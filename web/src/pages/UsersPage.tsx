@@ -24,7 +24,7 @@ import { AppSelect } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { opsApi, proxyApi, type ShareUriItem, type UserRecord } from "@/lib/api";
 import { EASE_OUT, SPRING_RAIL, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
-import { formatBytes, formatLabel } from "@/lib/utils";
+import { copyToClipboard, formatBytes, formatLabel } from "@/lib/utils";
 
 const STATUS_TABS = ["all", "active", "on_hold", "limited", "expired", "disabled"] as const;
 
@@ -159,12 +159,12 @@ export function UsersPage() {
   const baseOrigin = window.location.origin;
 
   const copySubUrl = async (token: string) => {
-    try {
-      await navigator.clipboard.writeText(`${baseOrigin}/sub/${token}`);
+    const ok = await copyToClipboard(`${baseOrigin}/sub/${token}`);
+    if (ok) {
       setCopiedSub(true);
       toast.success("Subscription link copied");
       setTimeout(() => setCopiedSub(false), 1800);
-    } catch {
+    } else {
       toast.error("Failed to copy link");
     }
   };

@@ -11,8 +11,7 @@ use crate::config_gen::bootstrap_default_zurvan_toml;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-async fn ensure_config_exists(state: &AppState) -> Result<(), ApiError> {
-    let config_path = state.zurvan.supervisor.config_path();
+pub async fn ensure_zurvan_config(config_path: &str, api_base_url: &str) -> Result<(), String> {
     if tokio::fs::try_exists(config_path).await.unwrap_or(false) {
         return Ok(());
     }
@@ -21,13 +20,22 @@ async fn ensure_config_exists(state: &AppState) -> Result<(), ApiError> {
     {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| ApiError::BadRequest(format!("cannot create config dir: {e}")))?;
+            .map_err(|e| format!("cannot create config dir: {e}"))?;
     }
-    let default_toml = bootstrap_default_zurvan_toml(state.zurvan.api.base_url());
+    let default_toml = bootstrap_default_zurvan_toml(api_base_url);
     tokio::fs::write(config_path, default_toml)
         .await
-        .map_err(|e| ApiError::BadRequest(format!("cannot write default config '{config_path}': {e}")))?;
+        .map_err(|e| format!("cannot write default config '{config_path}': {e}"))?;
     Ok(())
+}
+
+async fn ensure_config_exists(state: &AppState) -> Result<(), ApiError> {
+    ensure_zurvan_config(
+        state.zurvan.supervisor.config_path(),
+        state.zurvan.api.base_url(),
+    )
+    .await
+    .map_err(ApiError::BadRequest)
 }
 
 pub async fn status(
