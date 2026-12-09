@@ -64,31 +64,49 @@ Web UI (React 19 + TS 7 embedded via rust-embed) / REST & API Key Clients / Prom
 
 ## Quick start
 
-### Requirements
+### One-line install (prebuilt release)
 
-- **Rust `1.90+`** (Edition 2024; `rust-toolchain.toml` pins the workspace toolchain)
+Installs the latest prebuilt Linux `amd64` / `arm64` release binaries for both **Didvan** and **[Zurvan Core](https://github.com/ZethRise/Zurvan)** without compiling anything on your server. It automatically picks a random unused port (`10000–60000`), generates a random secret path and 32-byte `DIDVAN_MASTER_KEY`, creates a local SuperAdmin username and password on the server, installs the `didvan` CLI into `/usr/local/bin/didvan`, and starts `didvan.service`:
+
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/ZethRise/Didvan/master/install.sh)
+```
+
+### `didvan` CLI
+
+After installing, manage the panel directly from your terminal:
+
+| Command | Action |
+| --- | --- |
+| `didvan` | Open interactive control menu with live status |
+| `didvan status` | Show Didvan & Zurvan service state, URL, port, versions, memory, and load |
+| `didvan start` / `stop` / `restart` | Control `didvan.service` via `systemd` |
+| `didvan logs` | Stream live `journalctl` logs |
+| `didvan reset-pass` | Generate and apply a new random SuperAdmin password locally |
+| `didvan update` | Download and install the latest Didvan & Zurvan release binaries |
+| `didvan uninstall` | Stop services and remove binaries (preserves `/var/lib/didvan` data) |
+
+### Compile from source
+
+#### Requirements
+
+- **Rust `1.90+`** (Edition 2024)
 - **Node.js + `pnpm`** (build-time only for compiling `web/dist`; not needed on target servers)
 - **[Zurvan Core](https://github.com/ZethRise/Zurvan)** (`zurvan` binary on `PATH` or configured via `DIDVAN_ZURVAN_BIN`)
 
-### Build from source
-
 ```bash
-# 1. Build the embedded frontend bundle
+# 1. Clone the repository on your server
+git clone https://github.com/ZethRise/Didvan.git
+cd Didvan
+
+# 2. Build the embedded frontend bundle
 pnpm --dir web install
 pnpm --dir web build
 
-# 2. Build stripped release binaries (didvan-server + didvan-agent)
+# 3. Build stripped release binaries (didvan-server + didvan-agent)
 cargo build --release -p didvan-server -p didvan-agent
 
-# 3. Run Didvan (auto-starts Zurvan Core)
-./target/release/didvan-server --listen 0.0.0.0:8443
-```
-
-### Server install (systemd + random port)
-
-`packaging/install.sh` installs `didvan-server` and `didvan-agent` to `/usr/local/bin`, picks an unused random port in `10000–60000`, generates a unique 32-byte `DIDVAN_MASTER_KEY` into `/etc/didvan/didvan.env`, and enables `didvan.service`:
-
-```bash
+# 4. Install via systemd (auto-selects random port + master key) or run directly
 sudo ./packaging/install.sh
 ```
 

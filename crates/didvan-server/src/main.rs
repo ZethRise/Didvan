@@ -2,12 +2,14 @@ use std::net::{IpAddr, SocketAddr};
 
 use clap::Parser;
 use didvan_db::{Database, SecretVault};
+use didvan_shared::AdminRole;
 use didvan_zurvan::ZurvanBridge;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 use didvan_server::accounting::spawn_accounting_task;
+use didvan_server::auth::password;
 use didvan_server::build_router;
 use didvan_server::routes::system::spawn_backup_scheduler;
 use didvan_server::state::AppState;
@@ -40,6 +42,14 @@ struct ServerArgs {
     secure_cookies: bool,
     #[arg(long, env = "DIDVAN_IP_ALLOWLIST", value_delimiter = ',')]
     ip_allowlist: Vec<IpAddr>,
+    #[arg(long, default_value_t = false)]
+    init_only: bool,
+    #[arg(long, default_value_t = false)]
+    reset_password: bool,
+    #[arg(long, env = "DIDVAN_INIT_USERNAME")]
+    init_username: Option<String>,
+    #[arg(long, env = "DIDVAN_INIT_PASSWORD")]
+    init_password: Option<String>,
 }
 
 #[tokio::main]
@@ -60,6 +70,26 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    if args.init_only {
+        if let Err(err) = bootstrap_admin(&db, args.init_username.as_deref(), args.init_password.as_deref()).await {
+            error!(error = %err, "failed to initialize admin account");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.reset_password {
+        if let Err(err) = reset_admin_password(&db, args.init_username.as_deref(), args.init_password.as_deref()).await {
+            error!(error = %err, "failed to reset admin password");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.init_username.is_some() && args.init_password.is_some() {
+        let _ = bootstrap_admin(&db, args.init_username.as_deref(), args.init_password.as_deref()).await;
+    }
 
     if args.master_key == "didvan-dev-master-key-change-me" {
         warn!("DIDVAN_MASTER_KEY is set to the development default; set a strong 32-byte key in production");
@@ -158,4 +188,58 @@ async fn shutdown_signal() {
         () = terminate => {},
     }
     info!("shutdown signal received, stopping Didvan server");
+}
+
+async fn bootstrap_admin(
+    db: &Database,
+    username: Option<&str>,
+    raw_password: Option<&str>,
+) -> Result<(), String> {
+    let existing = db.count_admins().await.map_err(|e| e.to_string())?;
+    if existing > 0 {
+        return Ok(());
+    }
+    let user = username
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing --init-username".to_owned())?;
+    let pass = raw_password
+        .filter(|s| s.len() >= 8)
+        .ok_or_else(|| "missing --init-password (min 8 chars)".to_owned())?;
+    let hash = password::hash_password(pass).map_err(|e| format!("{e:?}"))?;
+    let _ = db
+        .create_admin(user, &hash, AdminRole::SuperAdmin)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn reset_admin_password(
+    db: &Database,
+    username: Option<&str>,
+    raw_password: Option<&str>,
+) -> Result<(), String> {
+    let pass = raw_password
+        .filter(|s| s.len() >= 8)
+        .ok_or_else(|| "missing --init-password (min 8 chars)".to_owned())?;
+    let target_user = if let Some(u) = username.map(str::trim).filter(|s| !s.is_empty()) {
+        u.to_owned()
+    } else {
+        let admins = db.list_admins().await.map_err(|e| e.to_string())?;
+        admins
+            .into_iter()
+            .find(|a| a.role == AdminRole::SuperAdmin)
+            .map(|a| a.username)
+            .ok_or_else(|| "no SuperAdmin account found".to_owned())?
+    };
+    let hash = password::hash_password(pass).map_err(|e| format!("{e:?}"))?;
+    let updated = db
+        .update_admin_password(&target_user, &hash)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !updated {
+        return Err(format!("admin '{target_user}' not found"));
+    }
+    println!("{target_user}");
+    Ok(())
 }

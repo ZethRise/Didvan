@@ -188,6 +188,23 @@ impl Database {
         Ok(result.rows_affected() > 0)
     }
 
+    pub async fn update_admin_password(
+        &self,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let result = sqlx::query(
+            "UPDATE admins SET password_hash = ?1, updated_at = ?2 WHERE username = ?3",
+        )
+        .bind(password_hash)
+        .bind(&now)
+        .bind(username)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn touch_admin_login(&self, id: Uuid) -> Result<(), DbError> {
         let now = Utc::now().to_rfc3339();
         sqlx::query("UPDATE admins SET last_login_at = ?1, updated_at = ?1 WHERE id = ?2")
