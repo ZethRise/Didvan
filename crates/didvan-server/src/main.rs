@@ -41,6 +41,10 @@ struct ServerArgs {
     zurvan_token: Option<String>,
     #[arg(long, env = "DIDVAN_SECURE_COOKIES", default_value_t = false)]
     secure_cookies: bool,
+    #[arg(long, env = "DIDVAN_TLS_CERT")]
+    tls_cert: Option<String>,
+    #[arg(long, env = "DIDVAN_TLS_KEY")]
+    tls_key: Option<String>,
     #[arg(long, env = "DIDVAN_IP_ALLOWLIST", value_delimiter = ',')]
     ip_allowlist: Vec<IpAddr>,
     #[arg(long, default_value_t = false)]
@@ -140,15 +144,24 @@ async fn main() {
     spawn_backup_scheduler(db, state.vault.clone(), events);
 
     let app = build_router(state);
-    let listener = match TcpListener::bind(args.listen).await {
+    if let (Some(cert_path), Some(key_path)) = (args.tls_cert.as_deref(), args.tls_key.as_deref()) {
+        serve_https(args.listen, cert_path, key_path, app, &zurvan_shutdown).await;
+    } else {
+        serve_http(args.listen, app, &zurvan_shutdown).await;
+    }
+}
+
+async fn serve_http(listen: SocketAddr, app: axum::Router, zurvan: &ZurvanBridge) {
+    let listener = match TcpListener::bind(listen).await {
         Ok(l) => l,
         Err(err) => {
-            error!(listen = %args.listen, error = %err, "failed to bind tcp listener");
+            let _ = zurvan.supervisor.stop().await;
+            error!(listen = %listen, error = %err, "failed to bind tcp listener");
             std::process::exit(1);
         }
     };
 
-    info!(listen = %args.listen, "Didvan server listening");
+    info!(listen = %listen, protocol = "http", "Didvan server listening");
     if let Err(err) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -156,11 +169,49 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     {
-        let _ = zurvan_shutdown.supervisor.stop().await;
+        let _ = zurvan.supervisor.stop().await;
         error!(error = %err, "server error");
         std::process::exit(1);
     }
-    let _ = zurvan_shutdown.supervisor.stop().await;
+    let _ = zurvan.supervisor.stop().await;
+}
+
+async fn serve_https(
+    listen: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    app: axum::Router,
+    zurvan: &ZurvanBridge,
+) {
+    let tls_config = match axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path)
+        .await
+    {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = zurvan.supervisor.stop().await;
+            error!(cert = %cert_path, key = %key_path, error = %err, "failed to load TLS certificate or key");
+            std::process::exit(1);
+        }
+    };
+
+    let handle = axum_server::Handle::new();
+    let shutdown_handle = handle.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+    });
+
+    info!(listen = %listen, protocol = "https", cert = %cert_path, "Didvan server listening");
+    if let Err(err) = axum_server::bind_rustls(listen, tls_config)
+        .handle(handle)
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+    {
+        let _ = zurvan.supervisor.stop().await;
+        error!(error = %err, "HTTPS server error");
+        std::process::exit(1);
+    }
+    let _ = zurvan.supervisor.stop().await;
 }
 
 fn spawn_zurvan_autostart(zurvan: ZurvanBridge) {

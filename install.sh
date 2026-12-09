@@ -237,6 +237,165 @@ if [ ! -f "${DATA_DIR}/didvan.db" ] || [ "$FRESH_INSTALL" = "true" ]; then
     --init-password "$ADMIN_PASS"
 fi
 
+set_env_var() {
+  local key="$1"
+  local val="$2"
+  if grep -qE "^${key}=" "$ENV_FILE" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
+  else
+    printf "%s=%s\n" "$key" "$val" >> "$ENV_FILE"
+  fi
+}
+
+unset_env_var() {
+  local key="$1"
+  if grep -qE "^${key}=" "$ENV_FILE" 2>/dev/null; then
+    sed -i "/^${key}=/d" "$ENV_FILE"
+  fi
+}
+
+ensure_acme_sh() {
+  if [ -x "${HOME}/.acme.sh/acme.sh" ]; then
+    echo "${HOME}/.acme.sh/acme.sh"
+    return 0
+  fi
+  if command -v acme.sh >/dev/null 2>&1; then
+    command -v acme.sh
+    return 0
+  fi
+  if ! command -v socat >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y -qq socat >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q socat >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q socat >/dev/null 2>&1 || true
+    fi
+  fi
+  info "Installing acme.sh for Let's Encrypt certificate issuance..."
+  curl -fsSL https://get.acme.sh | sh -s -- --install-online >/dev/null 2>&1 || return 1
+  if [ -x "${HOME}/.acme.sh/acme.sh" ]; then
+    echo "${HOME}/.acme.sh/acme.sh"
+    return 0
+  fi
+  return 1
+}
+
+issue_letsencrypt_cert() {
+  local target="$1"
+  local is_ip="$2"
+  local cert_dir="${CONFIG_DIR}/certs"
+  local cert_file="${cert_dir}/panel.crt"
+  local key_file="${cert_dir}/panel.key"
+  local acme_bin
+
+  mkdir -p "$cert_dir"
+  chmod 700 "$cert_dir"
+
+  acme_bin="$(ensure_acme_sh || true)"
+  if [ -z "$acme_bin" ]; then
+    warn "Could not install acme.sh; continuing with HTTP."
+    return 1
+  fi
+
+  "$acme_bin" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+  if [ "$is_ip" = "true" ]; then
+    info "Requesting Let's Encrypt short-lived IP certificate for ${target} (port 80)..."
+    if ! "$acme_bin" --issue --server letsencrypt --certificate-profile shortlived --standalone -d "$target" --keylength ec-256 --force; then
+      warn "Let's Encrypt IP certificate issuance failed (ensure port 80 is reachable). Falling back to HTTP."
+      return 1
+    fi
+  else
+    info "Requesting Let's Encrypt certificate for domain ${target} (port 80)..."
+    if ! "$acme_bin" --issue --server letsencrypt --standalone -d "$target" --keylength ec-256 --force; then
+      warn "Let's Encrypt certificate issuance failed for ${target} (ensure DNS A/AAAA points here and port 80 is reachable). Falling back to HTTP."
+      return 1
+    fi
+  fi
+
+  if ! "$acme_bin" --install-cert -d "$target" --ecc \
+    --fullchain-file "$cert_file" \
+    --key-file "$key_file" \
+    --reloadcmd "systemctl restart didvan.service"; then
+    warn "Certificate install step failed; falling back to HTTP."
+    return 1
+  fi
+
+  chmod 600 "$key_file"
+  chmod 644 "$cert_file"
+  set_env_var "DIDVAN_TLS_CERT" "$cert_file"
+  set_env_var "DIDVAN_TLS_KEY" "$key_file"
+  set_env_var "DIDVAN_SECURE_COOKIES" "true"
+  set_env_var "DIDVAN_TLS_HOST" "$target"
+  ok "Let's Encrypt HTTPS certificate installed for ${target}"
+  return 0
+}
+
+SERVER_IP="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
+PANEL_SCHEME="http"
+PANEL_HOST="$SERVER_IP"
+
+SSL_CHOICE="${DIDVAN_SSL_MODE:-}"
+if [ -z "$SSL_CHOICE" ] && [ -r /dev/tty ]; then
+  printf "\n"
+  printf "  %sPanel SSL / HTTPS Configuration%s\n" "$C_WHITE$C_BOLD" "$C_RESET"
+  printf "  %s1)%s Continue without SSL (HTTP)\n" "$C_BLUE$C_BOLD" "$C_RESET"
+  printf "  %s2)%s Issue Let's Encrypt HTTPS certificate for server IP (%s%s%s)\n" "$C_BLUE$C_BOLD" "$C_RESET" "$C_WHITE$C_BOLD" "$SERVER_IP" "$C_RESET"
+  printf "  %s3)%s Enter a domain or subdomain and issue Let's Encrypt HTTPS certificate\n\n" "$C_BLUE$C_BOLD" "$C_RESET"
+  printf "  %sSelect an option [1-3] (default 1):%s " "$C_WHITE$C_BOLD" "$C_RESET"
+  read -r SSL_CHOICE < /dev/tty || SSL_CHOICE="1"
+fi
+
+case "${SSL_CHOICE:-1}" in
+  2|ip)
+    if issue_letsencrypt_cert "$SERVER_IP" "true"; then
+      PANEL_SCHEME="https"
+      PANEL_HOST="$SERVER_IP"
+    else
+      unset_env_var "DIDVAN_TLS_CERT"
+      unset_env_var "DIDVAN_TLS_KEY"
+      unset_env_var "DIDVAN_SECURE_COOKIES"
+    fi
+    ;;
+  3|domain)
+    TLS_DOMAIN="${DIDVAN_TLS_DOMAIN:-}"
+    if [ -z "$TLS_DOMAIN" ] && [ -r /dev/tty ]; then
+      printf "  %sEnter your domain or subdomain (e.g. panel.example.com):%s " "$C_WHITE$C_BOLD" "$C_RESET"
+      read -r TLS_DOMAIN < /dev/tty || TLS_DOMAIN=""
+    fi
+    TLS_DOMAIN="$(printf '%s' "$TLS_DOMAIN" | tr -d '[:space:]')"
+    if [ -n "$TLS_DOMAIN" ] && issue_letsencrypt_cert "$TLS_DOMAIN" "false"; then
+      PANEL_SCHEME="https"
+      PANEL_HOST="$TLS_DOMAIN"
+    else
+      if [ -z "$TLS_DOMAIN" ]; then
+        warn "No domain entered; continuing with HTTP."
+      fi
+      unset_env_var "DIDVAN_TLS_CERT"
+      unset_env_var "DIDVAN_TLS_KEY"
+      unset_env_var "DIDVAN_SECURE_COOKIES"
+    fi
+    ;;
+  *)
+    if grep -qE '^DIDVAN_TLS_CERT=' "$ENV_FILE" 2>/dev/null && [ -z "${DIDVAN_SSL_MODE:-}" ]; then
+      EXISTING_CERT="$(grep -E '^DIDVAN_TLS_CERT=' "$ENV_FILE" | head -n 1 | cut -d'=' -f2-)"
+      if [ -n "$EXISTING_CERT" ] && [ -f "$EXISTING_CERT" ] && [ "${SSL_CHOICE:-}" != "1" ]; then
+        PANEL_SCHEME="https"
+        EXISTING_HOST="$(grep -E '^DIDVAN_TLS_HOST=' "$ENV_FILE" | head -n 1 | cut -d'=' -f2- || true)"
+        PANEL_HOST="${EXISTING_HOST:-$SERVER_IP}"
+      else
+        unset_env_var "DIDVAN_TLS_CERT"
+        unset_env_var "DIDVAN_TLS_KEY"
+        unset_env_var "DIDVAN_SECURE_COOKIES"
+      fi
+    else
+      unset_env_var "DIDVAN_TLS_CERT"
+      unset_env_var "DIDVAN_TLS_KEY"
+      unset_env_var "DIDVAN_SECURE_COOKIES"
+    fi
+    ;;
+esac
+
 if [ -d "/etc/systemd/system" ]; then
   if [ -f "${TMP_DIR}/didvan/didvan.service" ]; then
     install -m 644 "${TMP_DIR}/didvan/didvan.service" /etc/systemd/system/didvan.service
@@ -266,14 +425,12 @@ EOF
   systemctl enable --now didvan.service
 fi
 
-SERVER_IP="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
-
 printf "\n"
 printf "%s%s  ╔══════════════════════════════════════════════════════╗%s\n" "$C_BLUE" "$C_BOLD" "$C_RESET"
 printf "%s%s  ║%s  %s✓ DIDVAN INSTALLED & RUNNING%s                       %s%s║%s\n" \
   "$C_BLUE" "$C_BOLD" "$C_RESET" "$C_WHITE$C_BOLD" "$C_RESET" "$C_BLUE" "$C_BOLD" "$C_RESET"
 printf "%s%s  ╚══════════════════════════════════════════════════════╝%s\n\n" "$C_BLUE" "$C_BOLD" "$C_RESET"
-printf "  %sPanel URL%s    %shttp://%s:%s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE$C_BOLD" "$SERVER_IP" "$PANEL_PORT" "$PANEL_PATH" "$C_RESET"
+printf "  %sPanel URL%s    %s%s://%s:%s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE$C_BOLD" "$PANEL_SCHEME" "$PANEL_HOST" "$PANEL_PORT" "$PANEL_PATH" "$C_RESET"
 if [ -n "$ADMIN_USER" ]; then
   printf "  %sUsername%s     %s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE$C_BOLD" "$ADMIN_USER" "$C_RESET"
   printf "  %sPassword%s     %s%s%s\n" "$C_GREY" "$C_RESET" "$C_ORANGE$C_BOLD" "$ADMIN_PASS" "$C_RESET"
