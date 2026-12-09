@@ -147,7 +147,8 @@ pub async fn hot_reload(
         .await
         .map_err(|e| ApiError::Internal(format!("failed to persist config: {e}")))?;
 
-    let _ = state.zurvan.api.trigger_reload(&req.config_toml).await;
+    let _ = state.zurvan.supervisor.restart().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let generation = state
         .zurvan

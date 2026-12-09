@@ -28,7 +28,7 @@ pub async fn list_inbounds(
 pub async fn create_inbound(
     State(state): State<AppState>,
     auth: AuthContext,
-    Json(req): Json<UpsertInboundRequest>,
+    Json(mut req): Json<UpsertInboundRequest>,
 ) -> Result<(StatusCode, Json<InboundRecord>), ApiError> {
     auth.require_role(AdminRole::Admin)?;
     if req.tag.trim().is_empty() || req.port == 0 {
@@ -40,6 +40,7 @@ pub async fn create_inbound(
             req.port
         )));
     }
+    ensure_inbound_tls_files(&mut req).await?;
     let node_id = state.db.ensure_local_node().await?;
     let created = state.db.create_inbound(node_id, &req).await?;
     state.events.publish_alert(
@@ -54,7 +55,7 @@ pub async fn update_inbound(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(id): Path<Uuid>,
-    Json(req): Json<UpsertInboundRequest>,
+    Json(mut req): Json<UpsertInboundRequest>,
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Admin)?;
     if req.is_enabled && state.db.has_port_conflict(req.port, Some(id)).await? {
@@ -63,11 +64,82 @@ pub async fn update_inbound(
             req.port
         )));
     }
+    ensure_inbound_tls_files(&mut req).await?;
     let updated = state.db.update_inbound(id, &req).await?;
     if !updated {
         return Err(ApiError::NotFound("inbound not found".to_owned()));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ensure_inbound_tls_files(req: &mut UpsertInboundRequest) -> Result<(), ApiError> {
+    let Ok(mut tls) = serde_json::from_str::<serde_json::Value>(&req.tls_json) else {
+        return Ok(());
+    };
+    let Some(obj) = tls.as_object_mut() else {
+        return Ok(());
+    };
+    let security = obj
+        .get("security")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if security != "tls" {
+        return Ok(());
+    }
+    let has_cert = obj
+        .get("certificate_path")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_key = obj
+        .get("key_path")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_cert && has_key {
+        return Ok(());
+    }
+
+    let sni = obj
+        .get("server_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost")
+        .to_owned();
+    let safe_tag: String = req
+        .tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let cert_dir = if tokio::fs::try_exists("/var/lib/didvan").await.unwrap_or(false) {
+        std::path::PathBuf::from("/var/lib/didvan/certs")
+    } else {
+        std::path::PathBuf::from("./certs")
+    };
+    tokio::fs::create_dir_all(&cert_dir)
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to create inbound certs dir: {e}")))?;
+    let cert_path = cert_dir.join(format!("inbound-{safe_tag}.crt"));
+    let key_path = cert_dir.join(format!("inbound-{safe_tag}.key"));
+    let certified = rcgen::generate_simple_self_signed(vec![sni])
+        .map_err(|e| ApiError::Internal(format!("failed to generate inbound TLS cert: {e}")))?;
+    tokio::fs::write(&cert_path, certified.cert.pem())
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to write inbound TLS cert: {e}")))?;
+    tokio::fs::write(&key_path, certified.key_pair.serialize_pem())
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to write inbound TLS key: {e}")))?;
+
+    obj.insert(
+        "certificate_path".to_owned(),
+        serde_json::Value::String(cert_path.to_string_lossy().into_owned()),
+    );
+    obj.insert(
+        "key_path".to_owned(),
+        serde_json::Value::String(key_path.to_string_lossy().into_owned()),
+    );
+    obj.insert("allow_insecure".to_owned(), serde_json::Value::Bool(true));
+    req.tls_json = serde_json::to_string(&tls).unwrap_or_else(|_| req.tls_json.clone());
+    Ok(())
 }
 
 pub async fn delete_inbound(
@@ -322,12 +394,13 @@ pub async fn synthesize_config(
     let outbounds = state.db.list_outbounds().await?;
     let rules = state.db.list_routing_rules().await?;
     let rule_sets = state.db.list_rule_sets().await?;
+    let users = state.db.list_users().await?;
     let dns = match state.db.get_setting(DNS_SETTINGS_KEY).await? {
         Some(raw) => serde_json::from_str::<SplitDnsConfig>(&raw).unwrap_or_else(|_| default_split_dns()),
         None => default_split_dns(),
     };
 
-    let config_toml = synthesize_zurvan_toml(&inbounds, &outbounds, &rules, &rule_sets, &dns);
+    let config_toml = synthesize_zurvan_toml(&inbounds, &outbounds, &rules, &rule_sets, &dns, &users);
     Ok(Json(GeneratedConfigResponse {
         config_toml,
         inbound_count: inbounds.iter().filter(|i| i.is_enabled).count(),

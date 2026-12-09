@@ -6,6 +6,7 @@ import {
   Network,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -23,18 +24,25 @@ import { formatLabel } from "@/lib/utils";
 
 const ALL_PROTOCOLS = [
   { id: "vless", label: "VLESS" },
-  { id: "hysteria2", label: "Hysteria 2" },
-  { id: "tuic_v5", label: "TUIC v5" },
-  { id: "xhttp", label: "XHTTP" },
-  { id: "anytls", label: "AnyTLS" },
-  { id: "trojan", label: "Trojan" },
-  { id: "shadowsocks_2022", label: "Shadowsocks 2022" },
   { id: "vmess", label: "VMess AEAD" },
-  { id: "wireguard", label: "WireGuard" },
-  { id: "amneziawg", label: "AmneziaWG" },
-  { id: "shadowtls_v3", label: "ShadowTLS v3" },
-  { id: "ssh", label: "SSH" },
+  { id: "trojan", label: "Trojan" },
+  { id: "shadowsocks", label: "Shadowsocks 2022" },
+  { id: "hysteria2", label: "Hysteria 2" },
+  { id: "tuic", label: "TUIC v5" },
+  { id: "any-tls", label: "AnyTLS" },
+  { id: "wire-guard", label: "WireGuard" },
   { id: "mixed", label: "Mixed" },
+  { id: "socks", label: "SOCKS5" },
+  { id: "http", label: "HTTP Proxy" },
+];
+
+const SS_METHODS = [
+  { value: "2022-blake3-aes-128-gcm", label: "2022-blake3-aes-128-gcm" },
+  { value: "2022-blake3-aes-256-gcm", label: "2022-blake3-aes-256-gcm" },
+  { value: "2022-blake3-chacha20-poly1305", label: "2022-blake3-chacha20-poly1305" },
+  { value: "aes-256-gcm", label: "aes-256-gcm" },
+  { value: "aes-128-gcm", label: "aes-128-gcm" },
+  { value: "chacha20-poly1305", label: "chacha20-poly1305" },
 ];
 
 type SecurityMode = "none" | "tls" | "reality";
@@ -48,6 +56,74 @@ function parseJsonObj(raw: string): Record<string, unknown> {
   }
 }
 
+function randomUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const hex = () => Math.floor(Math.random() * 16).toString(16);
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16) || hex();
+  });
+}
+
+function randomBase64Key(byteLen: number): string {
+  const bytes = new Uint8Array(byteLen);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < byteLen; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let bin = "";
+  for (const b of bytes) {
+    bin += String.fromCharCode(b);
+  }
+  return btoa(bin);
+}
+
+function randomHex(bytesLen: number): string {
+  const bytes = new Uint8Array(bytesLen);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytesLen; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomPassword(len = 20): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = new Uint8Array(len);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  }
+  return Array.from(bytes, (b) => chars[b % chars.length]).join("");
+}
+
+function supportsTransport(proto: string): boolean {
+  return proto === "vless" || proto === "vmess" || proto === "trojan";
+}
+
+function supportsSecurity(proto: string): boolean {
+  return (
+    proto === "vless" ||
+    proto === "vmess" ||
+    proto === "trojan" ||
+    proto === "hysteria2" ||
+    proto === "tuic" ||
+    proto === "any-tls"
+  );
+}
+
+function supportsReality(proto: string): boolean {
+  return proto === "vless" || proto === "trojan";
+}
+
 export function InboundsPage() {
   const { data: inbounds, refetch } = useQuery({
     queryKey: ["inbounds"],
@@ -59,23 +135,43 @@ export function InboundsPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [keygenBusy, setKeygenBusy] = useState(false);
+  const [applyBusy, setApplyBusy] = useState(false);
 
   const [isEnabled, setIsEnabled] = useState(true);
   const [remark, setRemark] = useState("");
   const [protocol, setProtocol] = useState("vless");
   const [listen, setListen] = useState("0.0.0.0");
   const [port, setPort] = useState("443");
-  const [transport, setTransport] = useState("tcp");
-  const [security, setSecurity] = useState<SecurityMode>("reality");
+  const [sniffEnabled, setSniffEnabled] = useState(true);
+
+  const [clientUuid, setClientUuid] = useState("");
+  const [clientPassword, setClientPassword] = useState("");
   const [flow, setFlow] = useState("xtls-rprx-vision");
+  const [vmessSecurity, setVmessSecurity] = useState("auto");
+  const [ssMethod, setSsMethod] = useState("2022-blake3-aes-128-gcm");
+  const [hy2UpMbps, setHy2UpMbps] = useState("100");
+  const [hy2DownMbps, setHy2DownMbps] = useState("100");
+  const [hy2ObfsPassword, setHy2ObfsPassword] = useState("");
+  const [tuicCc, setTuicCc] = useState("bbr");
+
+  const [transport, setTransport] = useState("tcp");
+  const [transportPath, setTransportPath] = useState("/");
+  const [transportHost, setTransportHost] = useState("");
+  const [grpcServiceName, setGrpcServiceName] = useState("grpc");
+  const [xhttpMode, setXhttpMode] = useState("auto");
+
+  const [security, setSecurity] = useState<SecurityMode>("reality");
   const [dest, setDest] = useState("www.cloudflare.com:443");
   const [sni, setSni] = useState("www.cloudflare.com");
   const [fingerprint, setFingerprint] = useState("chrome");
   const [privateKey, setPrivateKey] = useState("");
   const [publicKey, setPublicKey] = useState("");
   const [shortId, setShortId] = useState("");
-  const [pqcEnabled, setPqcEnabled] = useState(true);
-  const [sniffEnabled, setSniffEnabled] = useState(true);
+  const [spiderX, setSpiderX] = useState("/");
+  const [certPath, setCertPath] = useState("");
+  const [keyPath, setKeyPath] = useState("");
+  const [alpn, setAlpn] = useState("h2,http/1.1");
+  const [allowInsecure, setAllowInsecure] = useState(false);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -91,6 +187,45 @@ export function InboundsPage() {
 
   const enabledCount = (inbounds ?? []).filter((i) => i.is_enabled).length;
 
+  const applyProtocolDefaults = (nextProto: string) => {
+    setProtocol(nextProto);
+    if (nextProto === "vless") {
+      setSecurity("reality");
+      setTransport("tcp");
+      setFlow("xtls-rprx-vision");
+      if (!clientUuid) setClientUuid(randomUuid());
+    } else if (nextProto === "vmess") {
+      setSecurity("none");
+      setTransport("ws");
+      setTransportPath("/vmess");
+      if (!clientUuid) setClientUuid(randomUuid());
+    } else if (nextProto === "trojan") {
+      setSecurity("tls");
+      setTransport("tcp");
+      setAlpn("h2,http/1.1");
+      if (!clientPassword) setClientPassword(randomPassword(20));
+    } else if (nextProto === "shadowsocks") {
+      setSecurity("none");
+      setSsMethod("2022-blake3-aes-128-gcm");
+      setClientPassword(randomBase64Key(16));
+    } else if (nextProto === "hysteria2") {
+      setSecurity("tls");
+      setAlpn("h3");
+      if (!clientPassword) setClientPassword(randomPassword(20));
+    } else if (nextProto === "tuic") {
+      setSecurity("tls");
+      setAlpn("h3");
+      if (!clientUuid) setClientUuid(randomUuid());
+      if (!clientPassword) setClientPassword(randomPassword(20));
+    } else if (nextProto === "any-tls") {
+      setSecurity("tls");
+      setAlpn("h2,http/1.1");
+      if (!clientPassword) setClientPassword(randomPassword(20));
+    } else {
+      setSecurity("none");
+    }
+  };
+
   const openAddModal = () => {
     setEditingId(null);
     setErrorMsg(null);
@@ -99,17 +234,33 @@ export function InboundsPage() {
     setProtocol("vless");
     setListen("0.0.0.0");
     setPort(String(Math.floor(Math.random() * 40000 + 10000)));
-    setTransport("tcp");
-    setSecurity("reality");
+    setSniffEnabled(true);
+    setClientUuid(randomUuid());
+    setClientPassword(randomPassword(20));
     setFlow("xtls-rprx-vision");
+    setVmessSecurity("auto");
+    setSsMethod("2022-blake3-aes-128-gcm");
+    setHy2UpMbps("100");
+    setHy2DownMbps("100");
+    setHy2ObfsPassword("");
+    setTuicCc("bbr");
+    setTransport("tcp");
+    setTransportPath("/");
+    setTransportHost("");
+    setGrpcServiceName("grpc");
+    setXhttpMode("auto");
+    setSecurity("reality");
     setDest("www.cloudflare.com:443");
     setSni("www.cloudflare.com");
     setFingerprint("chrome");
     setPrivateKey("");
     setPublicKey("");
-    setShortId("");
-    setPqcEnabled(true);
-    setSniffEnabled(true);
+    setShortId(randomHex(8));
+    setSpiderX("/");
+    setCertPath("");
+    setKeyPath("");
+    setAlpn("h2,http/1.1");
+    setAllowInsecure(false);
     setModalOpen(true);
   };
 
@@ -125,24 +276,74 @@ export function InboundsPage() {
     setProtocol(ib.protocol);
     setListen(ib.listen);
     setPort(String(ib.port));
+    setSniffEnabled(ib.sniff_enabled);
+
+    setClientUuid(typeof settings.uuid === "string" ? settings.uuid : randomUuid());
+    setClientPassword(typeof settings.password === "string" ? settings.password : "");
+    setFlow(typeof settings.flow === "string" ? settings.flow : "none");
+    setVmessSecurity(typeof settings.security === "string" ? settings.security : "auto");
+    setSsMethod(typeof settings.method === "string" ? settings.method : "2022-blake3-aes-128-gcm");
+    setHy2UpMbps(settings.up_mbps ? String(settings.up_mbps) : "100");
+    setHy2DownMbps(settings.down_mbps ? String(settings.down_mbps) : "100");
+    setHy2ObfsPassword(typeof settings.obfs_password === "string" ? settings.obfs_password : "");
+    setTuicCc(
+      typeof settings.congestion_control === "string" ? settings.congestion_control : "bbr",
+    );
+
     setTransport(typeof tr.type === "string" ? tr.type : "tcp");
+    setTransportPath(typeof tr.path === "string" ? tr.path : "/");
+    setTransportHost(typeof tr.host === "string" ? tr.host : "");
+    setGrpcServiceName(typeof tr.service_name === "string" ? tr.service_name : "grpc");
+    setXhttpMode(typeof tr.mode === "string" ? tr.mode : "auto");
+
     const sec: SecurityMode =
       tls.security === "reality" || typeof tls.public_key === "string"
         ? "reality"
-        : tls.enabled
+        : tls.security === "tls" || tls.enabled
           ? "tls"
           : "none";
     setSecurity(sec);
-    setFlow(typeof settings.flow === "string" ? settings.flow : "xtls-rprx-vision");
     setDest(typeof tls.dest === "string" ? tls.dest : "www.cloudflare.com:443");
-    setSni(typeof tls.server_name === "string" ? tls.server_name : "");
+    const sniList = Array.isArray(tls.server_names)
+      ? tls.server_names.join(",")
+      : typeof tls.server_name === "string"
+        ? tls.server_name
+        : "";
+    setSni(sniList);
     setFingerprint(typeof tls.fingerprint === "string" ? tls.fingerprint : "chrome");
     setPrivateKey(typeof tls.private_key === "string" ? tls.private_key : "");
     setPublicKey(typeof tls.public_key === "string" ? tls.public_key : "");
-    setShortId(typeof tls.short_id === "string" ? tls.short_id : "");
-    setPqcEnabled(Boolean(tls.pqc_x25519_mlkem768 ?? true));
-    setSniffEnabled(ib.sniff_enabled);
+    const sidList = Array.isArray(tls.short_ids)
+      ? tls.short_ids.join(",")
+      : typeof tls.short_id === "string"
+        ? tls.short_id
+        : "";
+    setShortId(sidList);
+    setSpiderX(typeof tls.spider_x === "string" ? tls.spider_x : "/");
+    setCertPath(typeof tls.certificate_path === "string" ? tls.certificate_path : "");
+    setKeyPath(typeof tls.key_path === "string" ? tls.key_path : "");
+    setAlpn(
+      Array.isArray(tls.alpn)
+        ? tls.alpn.join(",")
+        : typeof tls.alpn === "string"
+          ? tls.alpn
+          : "h2,http/1.1",
+    );
+    setAllowInsecure(Boolean(tls.allow_insecure));
     setModalOpen(true);
+  };
+
+  const handleApplyAndReload = async () => {
+    setApplyBusy(true);
+    try {
+      const synth = await proxyApi.synthesizeConfig();
+      await proxyApi.reloadConfig(synth.config_toml, "Apply inbounds from panel");
+      toast.success("Zurvan Core reloaded with active inbounds");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to apply config");
+    } finally {
+      setApplyBusy(false);
+    }
   };
 
   const handleToggleEnable = async (ib: InboundRecord) => {
@@ -217,36 +418,110 @@ export function InboundsPage() {
       return;
     }
 
-    const settings: Record<string, unknown> = {};
-    if (protocol === "vless") {
-      settings.flow = flow;
-      settings.pq_kex = pqcEnabled ? "mlkem768x25519plus" : "none";
+    if (supportsSecurity(protocol) && security === "reality" && (!privateKey.trim() || !publicKey.trim())) {
+      setErrorMsg("REALITY requires Private Key and Public Key. Click 'Get New Keys' to generate them.");
+      return;
     }
 
+    const settings: Record<string, unknown> = {};
+    if (protocol === "vless") {
+      settings.uuid = clientUuid.trim() || randomUuid();
+      settings.decryption = "none";
+      if (transport === "tcp" && (security === "tls" || security === "reality") && flow !== "none") {
+        settings.flow = flow;
+      }
+    } else if (protocol === "vmess") {
+      settings.uuid = clientUuid.trim() || randomUuid();
+      settings.security = vmessSecurity;
+    } else if (protocol === "trojan" || protocol === "any-tls") {
+      settings.password = clientPassword.trim() || randomPassword(20);
+    } else if (protocol === "shadowsocks") {
+      settings.method = ssMethod;
+      const keyBytes = ssMethod.includes("128") ? 16 : 32;
+      settings.password = clientPassword.trim() || randomBase64Key(keyBytes);
+    } else if (protocol === "hysteria2") {
+      settings.password = clientPassword.trim() || randomPassword(20);
+      const up = Number(hy2UpMbps);
+      const down = Number(hy2DownMbps);
+      if (Number.isFinite(up) && up > 0) settings.up_mbps = up;
+      if (Number.isFinite(down) && down > 0) settings.down_mbps = down;
+      if (hy2ObfsPassword.trim()) {
+        settings.obfs_type = "salamander";
+        settings.obfs_password = hy2ObfsPassword.trim();
+      }
+    } else if (protocol === "tuic") {
+      settings.uuid = clientUuid.trim() || randomUuid();
+      settings.password = clientPassword.trim() || randomPassword(20);
+      settings.congestion_control = tuicCc;
+    }
+
+    const sniList = sni
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const sidList = shortId
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const alpnList = alpn
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     const tls: Record<string, unknown> =
-      security === "none"
+      !supportsSecurity(protocol) || security === "none"
         ? {}
         : security === "reality"
           ? {
               enabled: true,
               security: "reality",
-              dest,
-              server_name: sni,
+              dest: dest.trim() || "www.cloudflare.com:443",
+              server_name: sniList[0] ?? "www.cloudflare.com",
+              server_names: sniList.length > 0 ? sniList : ["www.cloudflare.com"],
               fingerprint,
-              private_key: privateKey,
-              public_key: publicKey,
-              short_id: shortId,
-              pqc_x25519_mlkem768: pqcEnabled,
+              private_key: privateKey.trim(),
+              public_key: publicKey.trim(),
+              short_id: sidList[0] ?? "",
+              short_ids: sidList,
+              spider_x: spiderX.trim() || "/",
             }
           : {
               enabled: true,
               security: "tls",
-              server_name: sni,
+              server_name: sniList[0] ?? "",
               fingerprint,
-              pqc_x25519_mlkem768: pqcEnabled,
+              alpn: alpnList,
+              certificate_path: certPath.trim(),
+              key_path: keyPath.trim(),
+              allow_insecure: allowInsecure,
             };
 
-    const transportObj = transport === "tcp" ? {} : { type: transport };
+    const transportObj: Record<string, unknown> = !supportsTransport(protocol) || transport === "tcp"
+      ? {}
+      : transport === "ws"
+        ? {
+            type: "ws",
+            path: transportPath.trim() || "/",
+            ...(transportHost.trim() ? { host: transportHost.trim() } : {}),
+          }
+        : transport === "grpc"
+          ? {
+              type: "grpc",
+              service_name: grpcServiceName.trim() || "grpc",
+            }
+          : transport === "http-upgrade"
+            ? {
+                type: "http-upgrade",
+                path: transportPath.trim() || "/",
+                ...(transportHost.trim() ? { host: transportHost.trim() } : {}),
+              }
+            : {
+                type: "xhttp",
+                path: transportPath.trim() || "/",
+                ...(transportHost.trim() ? { host: transportHost.trim() } : {}),
+                mode: xhttpMode,
+              };
+
     const payload = {
       tag: remark.trim(),
       protocol,
@@ -282,16 +557,25 @@ export function InboundsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#FDFDFD]">Inbounds</h1>
           <p className="text-xs text-[#6E6E6E]">
-            Configure proxy listeners, transports, TLS, and REALITY settings for Zurvan Core
+            Configure encrypted proxy listeners, transports, TLS, and REALITY settings for Zurvan Core
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <Badge tone="grey" className="font-mono">
             {(inbounds ?? []).length} Total
           </Badge>
           <Badge tone="blue" className="font-mono">
             {enabledCount} Enabled
           </Badge>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={applyBusy}
+            onClick={() => void handleApplyAndReload()}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${applyBusy ? "animate-spin" : ""}`} />
+            {applyBusy ? "Reloading..." : "Apply & Reload"}
+          </Button>
           <Button size="sm" onClick={openAddModal}>
             <Plus className="h-3.5 w-3.5" strokeWidth={2} /> Add Inbound
           </Button>
@@ -344,9 +628,11 @@ export function InboundsPage() {
                   const secLabel =
                     tls.security === "reality" || typeof tls.public_key === "string"
                       ? "REALITY"
-                      : tls.enabled
+                      : tls.security === "tls" || tls.enabled
                         ? "TLS"
-                        : "None";
+                        : ib.protocol === "shadowsocks"
+                          ? "AEAD"
+                          : "None";
 
                   return (
                     <tr
@@ -443,7 +729,7 @@ export function InboundsPage() {
                 exit={{ opacity: 0, scale: 0.96, y: 6 }}
                 transition={{ duration: 0.18, ease: EASE_OUT }}
                 onClick={(e) => e.stopPropagation()}
-                className="w-full max-w-xl max-h-[88dvh] overflow-y-auto rounded-xl border border-[#6E6E6E]/35 bg-[#242424] p-6 shadow-2xl text-[#FDFDFD] space-y-4"
+                className="w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-xl border border-[#6E6E6E]/35 bg-[#242424] p-6 shadow-2xl text-[#FDFDFD] space-y-4"
               >
                 <div className="flex items-center justify-between">
                   <div>
@@ -451,7 +737,7 @@ export function InboundsPage() {
                       {editingId ? "Edit Inbound" : "Add Inbound"}
                     </h2>
                     <p className="text-xs text-[#6E6E6E]">
-                      Protocol, port, transport, and TLS / REALITY configuration
+                      Full protocol, credentials, transport, TLS, and REALITY configuration
                     </p>
                   </div>
                   <Button size="icon" variant="ghost" onClick={() => setModalOpen(false)}>
@@ -475,7 +761,7 @@ export function InboundsPage() {
                       <label className="block text-xs font-medium text-[#FDFDFD]/80">Protocol</label>
                       <AppSelect
                         value={protocol}
-                        onValueChange={setProtocol}
+                        onValueChange={applyProtocolDefaults}
                         options={ALL_PROTOCOLS.map((p) => ({ value: p.id, label: p.label }))}
                       />
                     </div>
@@ -509,57 +795,334 @@ export function InboundsPage() {
                         </Button>
                       </div>
                     </div>
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-medium text-[#FDFDFD]/80">Transmission</label>
-                      <AppSelect
-                        value={transport}
-                        onValueChange={setTransport}
-                        options={[
-                          { value: "tcp", label: "TCP" },
-                          { value: "xhttp", label: "XHTTP" },
-                          { value: "ws", label: "WebSocket" },
-                          { value: "grpc", label: "gRPC" },
-                          { value: "httpupgrade", label: "HTTPUpgrade" },
-                          { value: "sing-mux", label: "Sing Mux" },
-                        ]}
-                      />
-                    </div>
+                    {supportsTransport(protocol) && (
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-medium text-[#FDFDFD]/80">Transmission</label>
+                        <AppSelect
+                          value={transport}
+                          onValueChange={setTransport}
+                          options={[
+                            { value: "tcp", label: "TCP" },
+                            { value: "ws", label: "WebSocket" },
+                            { value: "grpc", label: "gRPC" },
+                            { value: "http-upgrade", label: "HTTPUpgrade" },
+                            { value: "xhttp", label: "XHTTP" },
+                          ]}
+                        />
+                      </div>
+                    )}
                   </div>
 
-                  <div className="space-y-2 pt-1">
-                    <label className="block text-xs font-medium text-[#FDFDFD]/80">Security</label>
-                    <div className="inline-flex rounded-lg border border-[#6E6E6E]/30 bg-[#161616] p-1">
-                      {(["none", "tls", "reality"] as const).map((mode) => {
-                        const active = security === mode;
-                        const label =
-                          mode === "none" ? "None" : mode === "tls" ? "TLS" : "REALITY";
-                        return (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() => setSecurity(mode)}
-                            className="relative rounded-md px-4 py-1.5 text-xs font-medium cursor-pointer border-0 bg-transparent"
-                          >
-                            {active && (
-                              <motion.div
-                                layoutId="inbound-security-pill"
-                                transition={SPRING_RAIL}
-                                className="absolute inset-0 rounded-md bg-[#007BB5]"
-                              />
-                            )}
-                            <span
-                              className={`relative z-10 ${active ? "text-[#FDFDFD]" : "text-[#FDFDFD]/70"}`}
+                  {(protocol === "vless" || protocol === "vmess") && (
+                    <div className="rounded-lg bg-[#161616] p-3.5 space-y-3">
+                      <div className="text-xs font-medium text-[#FDFDFD]">
+                        {protocol === "vless" ? "VLESS Settings" : "VMess Settings"}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Default Client UUID</label>
+                          <div className="flex gap-1.5">
+                            <Input
+                              value={clientUuid}
+                              onChange={(e) => setClientUuid(e.target.value)}
+                              className="font-mono text-xs h-9"
+                            />
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => setClientUuid(randomUuid())}
+                              title="Generate UUID"
                             >
-                              {label}
-                            </span>
-                          </button>
-                        );
-                      })}
+                              <Dices className="h-4 w-4 text-[#FDFDFD]" />
+                            </Button>
+                          </div>
+                        </div>
+                        {protocol === "vless" ? (
+                          <div className="space-y-1">
+                            <label className="block text-[11px] text-[#6E6E6E]">Flow</label>
+                            <AppSelect
+                              value={flow}
+                              onValueChange={setFlow}
+                              className="h-9 text-xs bg-[#242424]"
+                              options={[
+                                { value: "xtls-rprx-vision", label: "xtls-rprx-vision" },
+                                { value: "none", label: "None" },
+                              ]}
+                            />
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            <label className="block text-[11px] text-[#6E6E6E]">Cipher / Security</label>
+                            <AppSelect
+                              value={vmessSecurity}
+                              onValueChange={setVmessSecurity}
+                              className="h-9 text-xs bg-[#242424]"
+                              options={[
+                                { value: "auto", label: "Auto" },
+                                { value: "aes-128-gcm", label: "AES-128-GCM" },
+                                { value: "chacha20-poly1305", label: "ChaCha20-Poly1305" },
+                                { value: "none", label: "None" },
+                              ]}
+                            />
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
+                  )}
+
+                  {protocol === "shadowsocks" && (
+                    <div className="rounded-lg bg-[#161616] p-3.5 space-y-3">
+                      <div className="text-xs font-medium text-[#FDFDFD]">Shadowsocks Encryption</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Method</label>
+                          <AppSelect
+                            value={ssMethod}
+                            onValueChange={(m) => {
+                              setSsMethod(m);
+                              setClientPassword(randomBase64Key(m.includes("128") ? 16 : 32));
+                            }}
+                            className="h-9 text-xs bg-[#242424]"
+                            options={SS_METHODS}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Server Password / Key</label>
+                          <div className="flex gap-1.5">
+                            <Input
+                              value={clientPassword}
+                              onChange={(e) => setClientPassword(e.target.value)}
+                              className="font-mono text-xs h-9"
+                            />
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              onClick={() =>
+                                setClientPassword(randomBase64Key(ssMethod.includes("128") ? 16 : 32))
+                              }
+                              title="Generate Key"
+                            >
+                              <Dices className="h-4 w-4 text-[#FDFDFD]" />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {(protocol === "trojan" || protocol === "any-tls") && (
+                    <div className="rounded-lg bg-[#161616] p-3.5 space-y-2.5">
+                      <div className="text-xs font-medium text-[#FDFDFD]">
+                        {protocol === "trojan" ? "Trojan Authentication" : "AnyTLS Authentication"}
+                      </div>
+                      <div className="space-y-1">
+                        <label className="block text-[11px] text-[#6E6E6E]">Default Password</label>
+                        <div className="flex gap-1.5">
+                          <Input
+                            value={clientPassword}
+                            onChange={(e) => setClientPassword(e.target.value)}
+                            className="font-mono text-xs h-9"
+                          />
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => setClientPassword(randomPassword(20))}
+                            title="Generate Password"
+                          >
+                            <Dices className="h-4 w-4 text-[#FDFDFD]" />
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {protocol === "hysteria2" && (
+                    <div className="rounded-lg bg-[#161616] p-3.5 space-y-3">
+                      <div className="text-xs font-medium text-[#FDFDFD]">Hysteria 2 Settings</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Password</label>
+                          <div className="flex gap-1.5">
+                            <Input
+                              value={clientPassword}
+                              onChange={(e) => setClientPassword(e.target.value)}
+                              className="font-mono text-xs h-9"
+                            />
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => setClientPassword(randomPassword(20))}
+                              title="Generate Password"
+                            >
+                              <Dices className="h-4 w-4 text-[#FDFDFD]" />
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Salamander Obfs Password (Optional)</label>
+                          <Input
+                            value={hy2ObfsPassword}
+                            onChange={(e) => setHy2ObfsPassword(e.target.value)}
+                            placeholder="Leave blank for none"
+                            className="font-mono text-xs h-9"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Up Mbps</label>
+                          <Input
+                            value={hy2UpMbps}
+                            onChange={(e) => setHy2UpMbps(e.target.value)}
+                            className="font-mono text-xs h-9"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Down Mbps</label>
+                          <Input
+                            value={hy2DownMbps}
+                            onChange={(e) => setHy2DownMbps(e.target.value)}
+                            className="font-mono text-xs h-9"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {protocol === "tuic" && (
+                    <div className="rounded-lg bg-[#161616] p-3.5 space-y-3">
+                      <div className="text-xs font-medium text-[#FDFDFD]">TUIC v5 Settings</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">UUID</label>
+                          <Input
+                            value={clientUuid}
+                            onChange={(e) => setClientUuid(e.target.value)}
+                            className="font-mono text-xs h-9"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Password</label>
+                          <Input
+                            value={clientPassword}
+                            onChange={(e) => setClientPassword(e.target.value)}
+                            className="font-mono text-xs h-9"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Congestion Control</label>
+                          <AppSelect
+                            value={tuicCc}
+                            onValueChange={setTuicCc}
+                            className="h-9 text-xs bg-[#242424]"
+                            options={[
+                              { value: "bbr", label: "BBR" },
+                              { value: "cubic", label: "CUBIC" },
+                              { value: "new_reno", label: "New Reno" },
+                            ]}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {supportsTransport(protocol) && transport !== "tcp" && (
+                    <div className="rounded-lg bg-[#161616] p-3.5 space-y-3">
+                      <div className="text-xs font-medium text-[#FDFDFD]">
+                        {transport.toUpperCase()} Transport Settings
+                      </div>
+                      {transport === "grpc" ? (
+                        <div className="space-y-1">
+                          <label className="block text-[11px] text-[#6E6E6E]">Service Name</label>
+                          <Input
+                            value={grpcServiceName}
+                            onChange={(e) => setGrpcServiceName(e.target.value)}
+                            placeholder="grpc"
+                            className="font-mono text-xs h-9"
+                          />
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <label className="block text-[11px] text-[#6E6E6E]">Path</label>
+                            <Input
+                              value={transportPath}
+                              onChange={(e) => setTransportPath(e.target.value)}
+                              placeholder="/ws"
+                              className="font-mono text-xs h-9"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="block text-[11px] text-[#6E6E6E]">Host Header (Optional)</label>
+                            <Input
+                              value={transportHost}
+                              onChange={(e) => setTransportHost(e.target.value)}
+                              placeholder="cdn.example.com"
+                              className="font-mono text-xs h-9"
+                            />
+                          </div>
+                          {transport === "xhttp" && (
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[#6E6E6E]">XHTTP Mode</label>
+                              <AppSelect
+                                value={xhttpMode}
+                                onValueChange={setXhttpMode}
+                                className="h-9 text-xs bg-[#242424]"
+                                options={[
+                                  { value: "auto", label: "Auto" },
+                                  { value: "packet-up", label: "Packet Up" },
+                                  { value: "stream-up", label: "Stream Up" },
+                                  { value: "stream-one", label: "Stream One" },
+                                ]}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {supportsSecurity(protocol) && (
+                    <div className="space-y-2 pt-1">
+                      <label className="block text-xs font-medium text-[#FDFDFD]/80">Security</label>
+                      <div className="inline-flex rounded-lg border border-[#6E6E6E]/30 bg-[#161616] p-1">
+                        {(supportsReality(protocol)
+                          ? (["none", "tls", "reality"] as const)
+                          : (["none", "tls"] as const)
+                        ).map((mode) => {
+                          const active = security === mode;
+                          const label =
+                            mode === "none" ? "None" : mode === "tls" ? "TLS" : "REALITY";
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => setSecurity(mode)}
+                              className="relative rounded-md px-4 py-1.5 text-xs font-medium cursor-pointer border-0 bg-transparent"
+                            >
+                              {active && (
+                                <motion.div
+                                  layoutId="inbound-security-pill"
+                                  transition={SPRING_RAIL}
+                                  className="absolute inset-0 rounded-md bg-[#007BB5]"
+                                />
+                              )}
+                              <span
+                                className={`relative z-10 ${active ? "text-[#FDFDFD]" : "text-[#FDFDFD]/70"}`}
+                              >
+                                {label}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <AnimatePresence mode="wait" initial={false}>
-                    {security === "reality" && (
+                    {supportsSecurity(protocol) && security === "reality" && (
                       <motion.div
                         key="security-reality"
                         initial={{ opacity: 0, height: 0, y: -6 }}
@@ -584,18 +1147,20 @@ export function InboundsPage() {
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <div className="space-y-1">
-                              <label className="block text-[11px] text-[#6E6E6E]">Dest</label>
+                              <label className="block text-[11px] text-[#6E6E6E]">Target (Dest)</label>
                               <Input
                                 value={dest}
                                 onChange={(e) => setDest(e.target.value)}
+                                placeholder="www.cloudflare.com:443"
                                 className="font-mono text-xs h-9"
                               />
                             </div>
                             <div className="space-y-1">
-                              <label className="block text-[11px] text-[#6E6E6E]">Server Names (SNI)</label>
+                              <label className="block text-[11px] text-[#6E6E6E]">Server Names (SNI, CSV)</label>
                               <Input
                                 value={sni}
                                 onChange={(e) => setSni(e.target.value)}
+                                placeholder="www.cloudflare.com"
                                 className="font-mono text-xs h-9"
                               />
                             </div>
@@ -611,17 +1176,30 @@ export function InboundsPage() {
                                   { value: "safari", label: "Safari" },
                                   { value: "edge", label: "Edge" },
                                   { value: "ios", label: "iOS" },
+                                  { value: "android", label: "Android" },
+                                  { value: "random", label: "Random" },
                                 ]}
                               />
                             </div>
                             <div className="space-y-1">
-                              <label className="block text-[11px] text-[#6E6E6E]">Short ID</label>
-                              <Input
-                                value={shortId}
-                                onChange={(e) => setShortId(e.target.value)}
-                                placeholder="a1b2c3d4"
-                                className="font-mono text-xs h-9"
-                              />
+                              <label className="block text-[11px] text-[#6E6E6E]">Short IDs (CSV)</label>
+                              <div className="flex gap-1.5">
+                                <Input
+                                  value={shortId}
+                                  onChange={(e) => setShortId(e.target.value)}
+                                  placeholder="c63a039fafaab3c2"
+                                  className="font-mono text-xs h-9"
+                                />
+                                <Button
+                                  type="button"
+                                  size="icon"
+                                  variant="ghost"
+                                  onClick={() => setShortId(randomHex(8))}
+                                  title="Random Short ID"
+                                >
+                                  <Dices className="h-4 w-4 text-[#FDFDFD]" />
+                                </Button>
+                              </div>
                             </div>
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -634,7 +1212,7 @@ export function InboundsPage() {
                               />
                             </div>
                             <div className="space-y-1">
-                              <label className="block text-[11px] text-[#6E6E6E]">Public Key</label>
+                              <label className="block text-[11px] text-[#6E6E6E]">Public Key (pbk)</label>
                               <Input
                                 value={publicKey}
                                 onChange={(e) => setPublicKey(e.target.value)}
@@ -642,11 +1220,20 @@ export function InboundsPage() {
                               />
                             </div>
                           </div>
+                          <div className="space-y-1">
+                            <label className="block text-[11px] text-[#6E6E6E]">SpiderX</label>
+                            <Input
+                              value={spiderX}
+                              onChange={(e) => setSpiderX(e.target.value)}
+                              placeholder="/"
+                              className="font-mono text-xs h-9"
+                            />
+                          </div>
                         </div>
                       </motion.div>
                     )}
 
-                    {security === "tls" && (
+                    {supportsSecurity(protocol) && security === "tls" && (
                       <motion.div
                         key="security-tls"
                         initial={{ opacity: 0, height: 0, y: -6 }}
@@ -655,24 +1242,54 @@ export function InboundsPage() {
                         transition={{ duration: 0.22, ease: EASE_OUT }}
                         className="overflow-hidden"
                       >
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg bg-[#161616] p-3.5">
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-[#6E6E6E]">Domain / SNI</label>
-                            <Input
-                              value={sni}
-                              onChange={(e) => setSni(e.target.value)}
-                              placeholder="edge.example.com"
-                              className="font-mono text-xs h-9"
-                            />
+                        <div className="space-y-3 rounded-lg bg-[#161616] p-3.5">
+                          <div className="text-xs font-medium text-[#FDFDFD]">TLS Certificate Settings</div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[#6E6E6E]">Server Name (SNI)</label>
+                              <Input
+                                value={sni}
+                                onChange={(e) => setSni(e.target.value)}
+                                placeholder="edge.example.com"
+                                className="font-mono text-xs h-9"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[#6E6E6E]">ALPN (CSV)</label>
+                              <Input
+                                value={alpn}
+                                onChange={(e) => setAlpn(e.target.value)}
+                                placeholder="h2,http/1.1"
+                                className="font-mono text-xs h-9"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[#6E6E6E]">
+                                Cert Path (Blank = Auto Self-Signed)
+                              </label>
+                              <Input
+                                value={certPath}
+                                onChange={(e) => setCertPath(e.target.value)}
+                                placeholder="/etc/didvan/certs/panel.crt"
+                                className="font-mono text-xs h-9"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="block text-[11px] text-[#6E6E6E]">
+                                Key Path (Blank = Auto Self-Signed)
+                              </label>
+                              <Input
+                                value={keyPath}
+                                onChange={(e) => setKeyPath(e.target.value)}
+                                placeholder="/etc/didvan/certs/panel.key"
+                                className="font-mono text-xs h-9"
+                              />
+                            </div>
                           </div>
-                          <div className="space-y-1">
-                            <label className="block text-[11px] text-[#6E6E6E]">Flow</label>
-                            <Input
-                              value={flow}
-                              onChange={(e) => setFlow(e.target.value)}
-                              className="font-mono text-xs h-9"
-                            />
-                          </div>
+                          <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-[#FDFDFD]/85">
+                            <Switch checked={allowInsecure} onCheckedChange={setAllowInsecure} />
+                            <span>Allow Insecure (Self-Signed Certs)</span>
+                          </label>
                         </div>
                       </motion.div>
                     )}
@@ -686,10 +1303,6 @@ export function InboundsPage() {
                     <label className="flex items-center gap-2.5 cursor-pointer select-none">
                       <Switch checked={sniffEnabled} onCheckedChange={setSniffEnabled} />
                       <span>Sniffing</span>
-                    </label>
-                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                      <Switch checked={pqcEnabled} onCheckedChange={setPqcEnabled} />
-                      <span>Post Quantum TLS</span>
                     </label>
                   </div>
 
