@@ -63,6 +63,9 @@ pub fn synthesize_zurvan_toml(
     let _ = writeln!(out, "level = \"info\"");
     let _ = writeln!(out, "format = \"pretty\"\n");
 
+    let _ = writeln!(out, "[api]");
+    let _ = writeln!(out, "rest_listen = \"127.0.0.1:9090\"\n");
+
     let _ = writeln!(out, "[dns]");
     let _ = writeln!(out, "cache_capacity = {}", dns.cache_capacity);
     if let Some(ecs) = dns.edns_client_subnet.as_deref().filter(|s| !s.is_empty()) {

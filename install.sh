@@ -414,6 +414,7 @@ StateDirectory=didvan
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
+PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=${DATA_DIR} ${ZURVAN_DIR} ${CONFIG_DIR}
 
