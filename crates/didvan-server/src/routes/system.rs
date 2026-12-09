@@ -1,0 +1,1111 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use chrono::{Duration as ChronoDuration, Utc};
+use didvan_db::{Database, SecretVault};
+use didvan_shared::{
+    AdminRole, AlertSeverity, ApiKeyView, BackupScheduleView, BackupSnapshotRecord,
+    CreateApiKeyRequest, CreateApiKeyResponse, CreateBackupResponse, CreateNodeRequest,
+    CreatePlanPresetRequest, IssueTlsCertRequest, IssueTlsCertResponse, PanelMigrateRequest,
+    PanelMigrateResponse, PanelRestartResponse, PanelSettingsView, RestoreBackupRequest,
+    RestoreBackupResponse, SystemVersionResponse, UpdateBackupScheduleRequest,
+    UpdatePanelSettingsRequest, UpsertInboundRequest, UpsertOutboundRequest,
+    UpsertRoutingRuleRequest,
+};
+use serde_json::{Value, json};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::auth::{AuthContext, password};
+use crate::error::ApiError;
+use crate::state::AppState;
+use crate::telemetry::EventBus;
+
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<ApiKeyView>>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    Ok(Json(state.db.list_api_keys().await?))
+}
+
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateApiKeyRequest>,
+) -> Result<(StatusCode, Json<CreateApiKeyResponse>), ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    if req.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("API key name is required".to_owned()));
+    }
+    if !matches!(req.scope.as_str(), "read_only" | "provisioning" | "full_admin") {
+        return Err(ApiError::BadRequest("invalid API key scope".to_owned()));
+    }
+
+    let raw_secret = password::generate_token();
+    let raw_token = format!("dv_live_{raw_secret}");
+    let prefix = raw_token.chars().take(14).collect::<String>();
+    let hash = password::sha256_hex(&raw_token);
+
+    let key = state
+        .db
+        .create_api_key(&req.name, &prefix, &hash, &req.scope, Some(auth.admin.id))
+        .await?;
+    Ok((StatusCode::CREATED, Json(CreateApiKeyResponse { key, raw_token })))
+}
+
+pub async fn delete_api_key(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    if !state.db.delete_api_key(id).await? {
+        return Err(ApiError::NotFound("API key not found".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_backups(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<BackupSnapshotRecord>>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    Ok(Json(state.db.list_backup_snapshots().await?))
+}
+
+pub async fn create_backup(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<(StatusCode, Json<CreateBackupResponse>), ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let inbounds = state.db.list_inbounds().await?;
+    let outbounds = state.db.list_outbounds().await?;
+    let rules = state.db.list_routing_rules().await?;
+    let users = state.db.list_users().await?;
+    let nodes = state.db.list_nodes().await?;
+    let presets = state.db.list_plan_presets().await?;
+
+    let bundle = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "exported_at": Utc::now().to_rfc3339(),
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing_rules": rules,
+        "users": users,
+        "nodes": nodes,
+        "presets": presets,
+    });
+    let plain = serde_json::to_string(&bundle).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let encrypted_payload = state
+        .vault
+        .encrypt(&plain)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let sha256 = password::sha256_hex(&encrypted_payload);
+    let filename = format!(
+        "didvan-backup-{}.enc.json",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let size_bytes = i64::try_from(encrypted_payload.len()).unwrap_or(0);
+
+    let snapshot = state
+        .db
+        .insert_backup_snapshot(&filename, size_bytes, &sha256, "local")
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateBackupResponse {
+            snapshot,
+            encrypted_payload,
+        }),
+    ))
+}
+
+pub async fn migrate_panel(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<PanelMigrateRequest>,
+) -> Result<Json<PanelMigrateResponse>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let parsed: Value = serde_json::from_str(&req.payload_json)
+        .map_err(|e| ApiError::BadRequest(format!("invalid JSON export: {e}")))?;
+    let node_id = state.db.ensure_local_node().await?;
+
+    let mut imported_users = 0usize;
+    let mut imported_inbounds = 0usize;
+
+    if let Some(users) = parsed.get("users").and_then(Value::as_array) {
+        for item in users {
+            if let Some(username) = item.get("username").and_then(Value::as_str) {
+                let limit_bytes = item
+                    .get("data_limit")
+                    .or_else(|| item.get("traffic_limit_bytes"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let token = password::generate_token();
+                if state
+                    .db
+                    .create_user(
+                        username,
+                        None,
+                        "active",
+                        limit_bytes,
+                        None,
+                        None,
+                        0,
+                        &token,
+                        "none",
+                        Some(auth.admin.id),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    imported_users += 1;
+                }
+            }
+        }
+    }
+
+    if let Some(inbounds) = parsed.get("inbounds").and_then(Value::as_array) {
+        for (idx, item) in inbounds.iter().enumerate() {
+            let tag = item
+                .get("tag")
+                .or_else(|| item.get("remark"))
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("{}-in-{idx}", req.source_panel), str::to_owned);
+            let protocol = item
+                .get("protocol")
+                .or_else(|| item.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("vless")
+                .to_owned();
+            let port = item
+                .get("port")
+                .or_else(|| item.get("listen_port"))
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(443);
+
+            let upsert = UpsertInboundRequest {
+                tag,
+                protocol,
+                listen: "0.0.0.0".to_owned(),
+                port,
+                settings_json: "{}".to_owned(),
+                tls_json: "{}".to_owned(),
+                transport_json: "{}".to_owned(),
+                sniff_enabled: true,
+                is_enabled: false,
+            };
+            if state.db.create_inbound(node_id, &upsert).await.is_ok() {
+                imported_inbounds += 1;
+            }
+        }
+    }
+
+    Ok(Json(PanelMigrateResponse {
+        imported_users,
+        imported_inbounds,
+    }))
+}
+
+pub async fn system_version(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+) -> Json<SystemVersionResponse> {
+    let zurvan_version = match state.zurvan.cli.run_args(&["--version"]).await {
+        Ok(out) if out.success && !out.stdout.trim().is_empty() => out.stdout.trim().to_owned(),
+        _ => "not detected".to_owned(),
+    };
+    Json(SystemVersionResponse {
+        didvan_version: env!("CARGO_PKG_VERSION").to_owned(),
+        zurvan_version,
+        rust_edition: "2024".to_owned(),
+        target_arch: std::env::consts::ARCH.to_owned(),
+        database_engine: "SQLite WAL (sqlx)".to_owned(),
+    })
+}
+
+pub async fn openapi_spec() -> Json<Value> {
+    Json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Didvan Control Plane API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Native Rust management API for Zurvan Core"
+        },
+        "paths": {
+            "/api/v1/auth/status": { "get": { "summary": "Check initialization and session state" } },
+            "/api/v1/auth/login": { "post": { "summary": "Authenticate operator with password + optional TOTP" } },
+            "/api/v1/auth/api-key": { "post": { "summary": "Authenticate with scoped API key (API only)" } },
+            "/api/v1/inbounds": { "get": { "summary": "List inbounds" }, "post": { "summary": "Create inbound" } },
+            "/api/v1/outbounds": { "get": { "summary": "List outbounds" }, "post": { "summary": "Create outbound" } },
+            "/api/v1/routing-rules": { "get": { "summary": "List routing rules" }, "post": { "summary": "Create routing rule" } },
+            "/api/v1/config/synthesize": { "get": { "summary": "Synthesize canonical Zurvan TOML" } },
+            "/api/v1/zurvan/reload": { "post": { "summary": "Validate and arc-swap hot reload Zurvan Core" } },
+            "/api/v1/users": { "get": { "summary": "List users" }, "post": { "summary": "Provision user" } },
+            "/api/v1/nodes": { "get": { "summary": "List fleet nodes" }, "post": { "summary": "Register edge node" } },
+            "/api/v1/system/settings": { "get": { "summary": "Get panel network & HTTPS settings" }, "put": { "summary": "Update panel settings" } },
+            "/api/v1/system/tls/issue": { "post": { "summary": "Issue or renew panel TLS/ACME certificate" } },
+            "/api/v1/system/restart": { "post": { "summary": "Trigger graceful panel restart" } },
+            "/api/v1/system/api-keys": { "get": { "summary": "List API keys" }, "post": { "summary": "Generate scoped API key" } },
+            "/api/v1/system/backups": { "get": { "summary": "List encrypted backups" }, "post": { "summary": "Create encrypted snapshot" } },
+            "/api/v1/system/backups/schedule": { "get": { "summary": "Get automated backup schedule" }, "put": { "summary": "Update automated backup schedule" } },
+            "/api/v1/system/backups/restore": { "post": { "summary": "Restore encrypted backup snapshot" } },
+            "/sub/{token}": { "get": { "summary": "Auto-detecting client subscription endpoint" } },
+            "/metrics": { "get": { "summary": "Prometheus metrics exposition" } }
+        }
+    }))
+}
+
+pub async fn get_panel_settings(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<PanelSettingsView>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let default_allowlist = state
+        .ip_allowlist
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let settings = state
+        .db
+        .get_panel_settings(
+            &state.listen_host,
+            state.listen_port,
+            &state.panel_path,
+            &default_allowlist,
+            state.secure_cookies,
+        )
+        .await?;
+    Ok(Json(settings))
+}
+
+fn validate_safe_path(raw: &str, field: &str) -> Result<(), ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.contains("..") || trimmed.contains('\0') {
+        return Err(ApiError::BadRequest(format!(
+            "{field} contains forbidden path traversal characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tls_domain(raw: &str) -> Result<String, ApiError> {
+    let domain = raw.trim();
+    if domain.is_empty() || domain.len() > 253 || domain.starts_with('-') {
+        return Err(ApiError::BadRequest(
+            "invalid domain or IP address for TLS certificate".to_owned(),
+        ));
+    }
+    if !domain
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err(ApiError::BadRequest(
+            "domain contains invalid characters".to_owned(),
+        ));
+    }
+    Ok(domain.to_owned())
+}
+
+pub async fn update_panel_settings(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(mut req): Json<UpdatePanelSettingsRequest>,
+) -> Result<Json<PanelSettingsView>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    if req.listen_port < 1024 {
+        return Err(ApiError::BadRequest(
+            "listen_port must be between 1024 and 65535".to_owned(),
+        ));
+    }
+    if req.listen_host.trim().is_empty() {
+        return Err(ApiError::BadRequest("listen_host is required".to_owned()));
+    }
+    if !req.tls_domain.trim().is_empty() {
+        let _ = validate_tls_domain(&req.tls_domain)?;
+    }
+    validate_safe_path(&req.tls_cert_path, "tls_cert_path")?;
+    validate_safe_path(&req.tls_key_path, "tls_key_path")?;
+    if !matches!(req.tls_mode.as_str(), "self_signed" | "custom" | "acme") {
+        return Err(ApiError::BadRequest(
+            "tls_mode must be 'self_signed', 'custom', or 'acme'".to_owned(),
+        ));
+    }
+    if !matches!(req.acme_challenge.as_str(), "http_01" | "dns_01") {
+        return Err(ApiError::BadRequest(
+            "acme_challenge must be 'http_01' or 'dns_01'".to_owned(),
+        ));
+    }
+    let clean_path = req.panel_path.trim();
+    if clean_path.is_empty() {
+        "/".clone_into(&mut req.panel_path);
+    } else if !clean_path.starts_with('/') {
+        req.panel_path = format!("/{clean_path}");
+    }
+
+    let mut saved = state.db.upsert_panel_settings(&req, None).await?;
+    let restart_required = saved.listen_host != state.listen_host
+        || saved.listen_port != state.listen_port
+        || saved.panel_path != state.panel_path
+        || saved.https_enabled;
+    saved.restart_required = restart_required;
+
+    sync_env_file_if_present(&saved).await;
+
+    let _ = state
+        .db
+        .insert_audit_log(
+            Some(auth.admin.id),
+            Some(&auth.admin.username),
+            "system.settings.update",
+            "panel_settings",
+            Some("1"),
+            "127.0.0.1",
+            &json!({
+                "listen_host": saved.listen_host,
+                "listen_port": saved.listen_port,
+                "panel_path": saved.panel_path,
+                "https_enabled": saved.https_enabled,
+                "tls_mode": saved.tls_mode,
+            })
+            .to_string(),
+        )
+        .await;
+
+    Ok(Json(saved))
+}
+
+async fn sync_env_file_if_present(settings: &PanelSettingsView) {
+    let env_path = PathBuf::from("/etc/didvan/didvan.env");
+    let Ok(existing) = tokio::fs::read_to_string(&env_path).await else {
+        return;
+    };
+    let mut lines = Vec::new();
+    let mut wrote_listen = false;
+    let mut wrote_path = false;
+    let mut wrote_secure = false;
+
+    for line in existing.lines() {
+        if line.starts_with("DIDVAN_LISTEN=") {
+            lines.push(format!(
+                "DIDVAN_LISTEN={}:{}",
+                settings.listen_host, settings.listen_port
+            ));
+            wrote_listen = true;
+        } else if line.starts_with("DIDVAN_PANEL_PATH=") {
+            lines.push(format!("DIDVAN_PANEL_PATH={}", settings.panel_path));
+            wrote_path = true;
+        } else if line.starts_with("DIDVAN_SECURE_COOKIES=") {
+            lines.push(format!(
+                "DIDVAN_SECURE_COOKIES={}",
+                settings.secure_cookies
+            ));
+            wrote_secure = true;
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    if !wrote_listen {
+        lines.push(format!(
+            "DIDVAN_LISTEN={}:{}",
+            settings.listen_host, settings.listen_port
+        ));
+    }
+    if !wrote_path {
+        lines.push(format!("DIDVAN_PANEL_PATH={}", settings.panel_path));
+    }
+    if !wrote_secure {
+        lines.push(format!(
+            "DIDVAN_SECURE_COOKIES={}",
+            settings.secure_cookies
+        ));
+    }
+    let _ = tokio::fs::write(&env_path, format!("{}\n", lines.join("\n"))).await;
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn issue_tls_cert(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<IssueTlsCertRequest>,
+) -> Result<Json<IssueTlsCertResponse>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let domain = validate_tls_domain(&req.domain)?;
+    let domain = domain.as_str();
+
+    let cert_dir = PathBuf::from("./certs");
+    tokio::fs::create_dir_all(&cert_dir)
+        .await
+        .map_err(|e| ApiError::Internal(format!("failed to create certs directory: {e}")))?;
+
+    let cert_path = cert_dir.join("panel.crt");
+    let key_path = cert_dir.join("panel.key");
+    let cert_path_str = cert_path.to_string_lossy().to_string();
+    let key_path_str = key_path.to_string_lossy().to_string();
+
+    let (expires_at, message) = match req.mode.as_str() {
+        "self_signed" => {
+            let certified = rcgen::generate_simple_self_signed(vec![domain.to_owned()])
+                .map_err(|e| ApiError::Internal(format!("certificate generation failed: {e}")))?;
+            let cert_pem = certified.cert.pem();
+            let key_pem = certified.key_pair.serialize_pem();
+            tokio::fs::write(&cert_path, &cert_pem)
+                .await
+                .map_err(|e| ApiError::Internal(format!("failed to write cert: {e}")))?;
+            tokio::fs::write(&key_path, &key_pem)
+                .await
+                .map_err(|e| ApiError::Internal(format!("failed to write key: {e}")))?;
+            set_key_permissions(&key_path);
+            let exp = Utc::now() + ChronoDuration::days(365);
+            (
+                exp,
+                format!("Generated 365-day self-signed TLS certificate for {domain}"),
+            )
+        }
+        "acme" => {
+            let email = req
+                .acme_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::BadRequest("ACME email address is required".to_owned())
+                })?;
+            let probe_token = password::generate_token();
+            state
+                .acme_challenges
+                .insert(probe_token.clone(), format!("{probe_token}.didvan-acme-ready"));
+
+            let certbot_ok = try_run_certbot(domain, email, &cert_path, &key_path).await;
+            if certbot_ok {
+                let exp = Utc::now() + ChronoDuration::days(90);
+                (
+                    exp,
+                    format!("Issued Let's Encrypt ACME certificate for {domain} ({email})"),
+                )
+            } else {
+                let certified = rcgen::generate_simple_self_signed(vec![domain.to_owned()])
+                    .map_err(|e| {
+                        ApiError::Internal(format!("bootstrap certificate failed: {e}"))
+                    })?;
+                tokio::fs::write(&cert_path, certified.cert.pem())
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("failed to write cert: {e}")))?;
+                tokio::fs::write(&key_path, certified.key_pair.serialize_pem())
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("failed to write key: {e}")))?;
+                set_key_permissions(&key_path);
+                let exp = Utc::now() + ChronoDuration::days(90);
+                (
+                    exp,
+                    format!(
+                        "ACME HTTP-01 responder active at /.well-known/acme-challenge/ for {domain}; bootstrap TLS cert written (install certbot on host for automated Let's Encrypt renewal)"
+                    ),
+                )
+            }
+        }
+        "custom" => {
+            let cert_data = tokio::fs::read_to_string(&cert_path)
+                .await
+                .map_err(|e| ApiError::BadRequest(format!("cannot read {cert_path_str}: {e}")))?;
+            let key_data = tokio::fs::read_to_string(&key_path)
+                .await
+                .map_err(|e| ApiError::BadRequest(format!("cannot read {key_path_str}: {e}")))?;
+            if !cert_data.contains("BEGIN CERTIFICATE") || !key_data.contains("PRIVATE KEY") {
+                return Err(ApiError::BadRequest(
+                    "custom certificate or private key is not valid PEM".to_owned(),
+                ));
+            }
+            (
+                Utc::now() + ChronoDuration::days(365),
+                format!("Validated custom PEM certificate for {domain}"),
+            )
+        }
+        other => {
+            return Err(ApiError::BadRequest(format!("unsupported TLS mode: {other}")));
+        }
+    };
+
+    let current = state
+        .db
+        .get_panel_settings(
+            &state.listen_host,
+            state.listen_port,
+            &state.panel_path,
+            "",
+            state.secure_cookies,
+        )
+        .await?;
+
+    let updated_req = UpdatePanelSettingsRequest {
+        listen_host: current.listen_host,
+        listen_port: current.listen_port,
+        panel_path: current.panel_path,
+        ip_allowlist: current.ip_allowlist,
+        https_enabled: true,
+        tls_mode: req.mode.clone(),
+        tls_domain: domain.to_owned(),
+        acme_email: req.acme_email.unwrap_or(current.acme_email),
+        acme_challenge: req.acme_challenge.unwrap_or(current.acme_challenge),
+        tls_cert_path: cert_path_str.clone(),
+        tls_key_path: key_path_str.clone(),
+        secure_cookies: true,
+    };
+    let _ = state
+        .db
+        .upsert_panel_settings(&updated_req, Some(expires_at))
+        .await?;
+
+    state.events.publish_alert(
+        AlertSeverity::Info,
+        "TLS Certificate Updated",
+        message.clone(),
+    );
+
+    Ok(Json(IssueTlsCertResponse {
+        mode: req.mode,
+        domain: domain.to_owned(),
+        cert_path: cert_path_str,
+        key_path: key_path_str,
+        expires_at,
+        message,
+    }))
+}
+
+async fn try_run_certbot(
+    domain: &str,
+    email: &str,
+    cert_path: &PathBuf,
+    key_path: &PathBuf,
+) -> bool {
+    let status = tokio::process::Command::new("certbot")
+        .args([
+            "certonly",
+            "--non-interactive",
+            "--agree-tos",
+            "--standalone",
+            "-m",
+            email,
+            "-d",
+            domain,
+        ])
+        .status()
+        .await;
+    let Ok(st) = status else {
+        return false;
+    };
+    if !st.success() {
+        return false;
+    }
+    let live_cert = PathBuf::from(format!("/etc/letsencrypt/live/{domain}/fullchain.pem"));
+    let live_key = PathBuf::from(format!("/etc/letsencrypt/live/{domain}/privkey.pem"));
+    tokio::fs::copy(live_cert, cert_path).await.is_ok()
+        && tokio::fs::copy(live_key, key_path).await.is_ok()
+}
+
+fn set_key_permissions(path: &PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+pub async fn acme_challenge_handler(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<String, StatusCode> {
+    state
+        .acme_challenges
+        .get(&token)
+        .map(|entry| entry.value().clone())
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn restart_panel(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<(StatusCode, Json<PanelRestartResponse>), ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let settings = state
+        .db
+        .get_panel_settings(
+            &state.listen_host,
+            state.listen_port,
+            &state.panel_path,
+            "",
+            state.secure_cookies,
+        )
+        .await?;
+    let scheme = if settings.https_enabled { "https" } else { "http" };
+    let host = if settings.tls_domain.is_empty() {
+        if settings.listen_host == "0.0.0.0" {
+            "127.0.0.1".to_owned()
+        } else {
+            settings.listen_host.clone()
+        }
+    } else {
+        settings.tls_domain.clone()
+    };
+    let target_url = format!("{scheme}://{host}:{}{}", settings.listen_port, settings.panel_path);
+
+    let _ = state
+        .db
+        .insert_audit_log(
+            Some(auth.admin.id),
+            Some(&auth.admin.username),
+            "system.restart",
+            "panel",
+            None,
+            "127.0.0.1",
+            &json!({ "target_url": target_url }).to_string(),
+        )
+        .await;
+
+    if !cfg!(test) {
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            info!("restarting didvan-server as requested by operator");
+            std::process::exit(0);
+        });
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(PanelRestartResponse {
+            scheduled: true,
+            target_url,
+            message: "Graceful restart scheduled; systemd will bring Didvan back online momentarily."
+                .to_owned(),
+        }),
+    ))
+}
+
+pub async fn get_backup_schedule(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<BackupScheduleView>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    Ok(Json(state.db.get_backup_schedule().await?))
+}
+
+pub async fn update_backup_schedule(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<UpdateBackupScheduleRequest>,
+) -> Result<Json<BackupScheduleView>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    if req.local_dir.trim().is_empty() {
+        return Err(ApiError::BadRequest("local_dir is required".to_owned()));
+    }
+    validate_safe_path(&req.local_dir, "local_dir")?;
+    let ak_enc = req
+        .s3_access_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| state.vault.encrypt(s))
+        .transpose()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let sk_enc = req
+        .s3_secret_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| state.vault.encrypt(s))
+        .transpose()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+
+    let saved = state
+        .db
+        .upsert_backup_schedule(&req, ak_enc.as_deref(), sk_enc.as_deref())
+        .await?;
+    Ok(Json(saved))
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn restore_backup(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<RestoreBackupRequest>,
+) -> Result<Json<RestoreBackupResponse>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    let plain = state
+        .vault
+        .decrypt(req.encrypted_payload.trim())
+        .map_err(|_| {
+            ApiError::BadRequest(
+                "failed to decrypt backup payload (invalid key or corrupted archive)".to_owned(),
+            )
+        })?;
+    let parsed: Value = serde_json::from_str(&plain)
+        .map_err(|e| ApiError::BadRequest(format!("invalid backup bundle JSON: {e}")))?;
+
+    let node_id = state.db.ensure_local_node().await?;
+    let mut restored_inbounds = 0usize;
+    let mut restored_outbounds = 0usize;
+    let mut restored_rules = 0usize;
+    let mut restored_users = 0usize;
+    let mut restored_nodes = 0usize;
+    let mut restored_presets = 0usize;
+
+    if let Some(items) = parsed.get("inbounds").and_then(Value::as_array) {
+        for item in items {
+            let Some(tag) = item.get("tag").and_then(Value::as_str) else {
+                continue;
+            };
+            let upsert = UpsertInboundRequest {
+                tag: tag.to_owned(),
+                protocol: item
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("vless")
+                    .to_owned(),
+                listen: item
+                    .get("listen")
+                    .and_then(Value::as_str)
+                    .unwrap_or("0.0.0.0")
+                    .to_owned(),
+                port: item
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(443),
+                settings_json: item
+                    .get("settings_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_owned(),
+                tls_json: item
+                    .get("tls_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_owned(),
+                transport_json: item
+                    .get("transport_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_owned(),
+                sniff_enabled: item
+                    .get("sniff_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                is_enabled: item
+                    .get("is_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            if state.db.create_inbound(node_id, &upsert).await.is_ok() {
+                restored_inbounds += 1;
+            }
+        }
+    }
+
+    if let Some(items) = parsed.get("outbounds").and_then(Value::as_array) {
+        for item in items {
+            let Some(tag) = item.get("tag").and_then(Value::as_str) else {
+                continue;
+            };
+            let upsert = UpsertOutboundRequest {
+                tag: tag.to_owned(),
+                protocol: item
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("direct")
+                    .to_owned(),
+                settings_json: item
+                    .get("settings_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_owned(),
+                is_default: item
+                    .get("is_default")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            if state.db.create_outbound(node_id, &upsert).await.is_ok() {
+                restored_outbounds += 1;
+            }
+        }
+    }
+
+    if let Some(items) = parsed.get("routing_rules").and_then(Value::as_array) {
+        for item in items {
+            let upsert = UpsertRoutingRuleRequest {
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Restored Rule")
+                    .to_owned(),
+                priority: item
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(100),
+                match_json: item
+                    .get("match_json")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}")
+                    .to_owned(),
+                outbound_tag: item
+                    .get("outbound_tag")
+                    .and_then(Value::as_str)
+                    .unwrap_or("direct")
+                    .to_owned(),
+                is_enabled: item
+                    .get("is_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
+            if state.db.create_routing_rule(node_id, &upsert).await.is_ok() {
+                restored_rules += 1;
+            }
+        }
+    }
+
+    if let Some(items) = parsed.get("users").and_then(Value::as_array) {
+        for item in items {
+            let Some(username) = item.get("username").and_then(Value::as_str) else {
+                continue;
+            };
+            let email = item.get("email").and_then(Value::as_str);
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let limit_bytes = item
+                .get("traffic_limit_bytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let ip_limit = item
+                .get("ip_limit")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let reset_strategy = item
+                .get("reset_strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            let sub_token = item
+                .get("sub_token")
+                .and_then(Value::as_str)
+                .map_or_else(password::generate_token, str::to_owned);
+            if state
+                .db
+                .create_user(
+                    username,
+                    email,
+                    status,
+                    limit_bytes,
+                    None,
+                    None,
+                    ip_limit,
+                    &sub_token,
+                    reset_strategy,
+                    Some(auth.admin.id),
+                )
+                .await
+                .is_ok()
+            {
+                restored_users += 1;
+            }
+        }
+    }
+
+    if let Some(items) = parsed.get("nodes").and_then(Value::as_array) {
+        for item in items {
+            if item.get("is_local").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(address) = item.get("address").and_then(Value::as_str) else {
+                continue;
+            };
+            let tags: Vec<String> = item
+                .get("tags_json")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let req_node = CreateNodeRequest {
+                name: name.to_owned(),
+                address: address.to_owned(),
+                api_port: item
+                    .get("api_port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(9090),
+                country_code: item
+                    .get("country_code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                lat: item.get("lat").and_then(Value::as_f64),
+                lon: item.get("lon").and_then(Value::as_f64),
+                tags,
+            };
+            if state.db.create_node(&req_node).await.is_ok() {
+                restored_nodes += 1;
+            }
+        }
+    }
+
+    if let Some(items) = parsed.get("presets").and_then(Value::as_array) {
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let req_preset = CreatePlanPresetRequest {
+                name: name.to_owned(),
+                traffic_limit_gb: item
+                    .get("traffic_limit_gb")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(50),
+                expire_days: item
+                    .get("expire_days")
+                    .and_then(Value::as_i64)
+                    .and_then(|d| i32::try_from(d).ok())
+                    .unwrap_or(30),
+                ip_limit: item
+                    .get("ip_limit")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(2),
+                reset_strategy: item
+                    .get("reset_strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("monthly")
+                    .to_owned(),
+            };
+            if state.db.create_plan_preset(&req_preset).await.is_ok() {
+                restored_presets += 1;
+            }
+        }
+    }
+
+    state.events.publish_alert(
+        AlertSeverity::Info,
+        "Backup Restored",
+        format!(
+            "Restored {restored_inbounds} inbounds, {restored_users} clients, {restored_rules} rules"
+        ),
+    );
+
+    Ok(Json(RestoreBackupResponse {
+        restored_inbounds,
+        restored_outbounds,
+        restored_rules,
+        restored_users,
+        restored_nodes,
+        restored_presets,
+    }))
+}
+
+pub fn spawn_backup_scheduler(db: Database, vault: Arc<SecretVault>, events: EventBus) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let Ok(sched) = db.get_backup_schedule().await else {
+                continue;
+            };
+            if !sched.enabled {
+                continue;
+            }
+            let due = sched.last_run_at.is_none_or(|last| {
+                Utc::now().signed_duration_since(last)
+                    >= ChronoDuration::hours(sched.interval_hours.max(1))
+            });
+            if !due {
+                continue;
+            }
+
+            if let Err(err) = run_scheduled_backup(&db, &vault, &sched).await {
+                warn!(error = %err, "scheduled backup failed");
+                let _ = db
+                    .record_backup_schedule_run(&format!("error: {err}"))
+                    .await;
+            } else {
+                let _ = db.record_backup_schedule_run("ok").await;
+                events.publish_alert(
+                    AlertSeverity::Info,
+                    "Scheduled Backup Completed",
+                    format!("Encrypted snapshot saved to {}", sched.local_dir),
+                );
+            }
+        }
+    });
+}
+
+async fn run_scheduled_backup(
+    db: &Database,
+    vault: &SecretVault,
+    sched: &BackupScheduleView,
+) -> Result<(), String> {
+    let inbounds = db.list_inbounds().await.map_err(|e| e.to_string())?;
+    let outbounds = db.list_outbounds().await.map_err(|e| e.to_string())?;
+    let rules = db.list_routing_rules().await.map_err(|e| e.to_string())?;
+    let users = db.list_users().await.map_err(|e| e.to_string())?;
+    let nodes = db.list_nodes().await.map_err(|e| e.to_string())?;
+    let presets = db.list_plan_presets().await.map_err(|e| e.to_string())?;
+
+    let bundle = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "exported_at": Utc::now().to_rfc3339(),
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing_rules": rules,
+        "users": users,
+        "nodes": nodes,
+        "presets": presets,
+    });
+    let plain = serde_json::to_string(&bundle).map_err(|e| e.to_string())?;
+    let encrypted = vault.encrypt(&plain).map_err(|e| e.to_string())?;
+    let sha256 = password::sha256_hex(&encrypted);
+    let filename = format!(
+        "didvan-auto-{}.enc.json",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let dir = PathBuf::from(&sched.local_dir);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let out_path = dir.join(&filename);
+    tokio::fs::write(&out_path, &encrypted)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let size_bytes = i64::try_from(encrypted.len()).unwrap_or(0);
+    let _ = db
+        .insert_backup_snapshot(&filename, size_bytes, &sha256, "scheduled")
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let keep = usize::try_from(sched.retention_count.max(1)).unwrap_or(14);
+    if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+        let mut files = Vec::new();
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("didvan-auto-") && name.ends_with(".enc.json") {
+                files.push((name, ent.path()));
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in files.into_iter().skip(keep) {
+            let _ = tokio::fs::remove_file(old_path).await;
+        }
+    }
+
+    Ok(())
+}

@@ -1,0 +1,89 @@
+pub mod accounting;
+pub mod assets;
+pub mod auth;
+pub mod config_gen;
+pub mod error;
+pub mod routes;
+pub mod state;
+pub mod telemetry;
+
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::{
+    CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use tower_http::compression::CompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::state::AppState;
+
+async fn ip_allowlist_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !state.ip_allowlist.is_empty()
+        && let Some(ConnectInfo(addr)) = request.extensions().get::<ConnectInfo<SocketAddr>>()
+        && !state.is_ip_allowed(addr.ip())
+    {
+        return (StatusCode::FORBIDDEN, "IP address not in panel allowlist").into_response();
+    }
+    next.run(request).await
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = routes::api_router();
+    let prefix = state.panel_path.trim_end_matches('/').to_owned();
+
+    let mut panel_router = Router::new().nest("/api/v1", api.clone());
+    if !prefix.is_empty() && prefix != "/" {
+        panel_router = panel_router.nest(&format!("{prefix}/api/v1"), api);
+    }
+    let panel_router = panel_router
+        .fallback(assets::serve_spa)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ip_allowlist_middleware,
+        ));
+
+    Router::new()
+        .route("/metrics", get(routes::ops::prometheus_metrics))
+        .route("/sub/{token}", get(routes::subscriptions::public_sub_endpoint))
+        .route(
+            "/.well-known/acme-challenge/{token}",
+            get(routes::system::acme_challenge_handler),
+        )
+        .merge(panel_router)
+        .layer(CompressionLayer::new())
+        .layer(TraceLayer::new_for_http())
+        .layer(SetResponseHeaderLayer::overriding(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
+            ),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+        ))
+        .with_state(state)
+}

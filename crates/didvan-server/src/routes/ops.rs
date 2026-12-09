@@ -1,0 +1,478 @@
+use std::fmt::Write;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{Duration, Utc};
+use didvan_shared::{
+    AdminRole, AgentHeartbeatRequest, AlertSeverity, BulkUserActionRequest,
+    CreateFirewallBanRequest, CreateNodeRequest, CreateNotificationChannelRequest,
+    CreatePlanPresetRequest, CreateUserRequest, FirewallBanRecord, NftablesPreviewResponse,
+    NodeRecord, NotificationChannelView, PlanPresetRecord, ResellerQuotaView, RouteTraceRequest,
+    RouteTraceResponse, UpsertResellerQuotaRequest, UserRecord,
+};
+use serde_json::Value;
+use sysinfo::System;
+use uuid::Uuid;
+
+use crate::accounting::dispatch_notification;
+use crate::auth::{AuthContext, password};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<UserRecord>>, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    let users = state.db.list_users().await?;
+    Ok(Json(users))
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<UserRecord>), ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    let username = req.username.trim();
+    if username.len() < 2 || username.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "username must be between 2 and 64 characters".to_owned(),
+        ));
+    }
+    let limit_bytes = i64::try_from(req.traffic_limit_gb.saturating_mul(1024 * 1024 * 1024))
+        .unwrap_or(i64::MAX);
+    let (status, expire_at, on_hold_secs) = if let Some(hold_days) = req.on_hold_days.filter(|&d| d > 0) {
+        ("on_hold", None, Some(i64::from(hold_days) * 86_400))
+    } else {
+        let exp = req
+            .expire_days
+            .filter(|&d| d > 0)
+            .map(|d| Utc::now() + Duration::days(i64::from(d)));
+        ("active", exp, None)
+    };
+    let token = password::generate_token();
+
+    let created = state
+        .db
+        .create_user(
+            username,
+            req.email.as_deref(),
+            status,
+            limit_bytes,
+            expire_at,
+            on_hold_secs,
+            req.ip_limit,
+            &token,
+            &req.reset_strategy,
+            Some(auth.admin.id),
+        )
+        .await?;
+    if !req.inbound_ids.is_empty()
+        && let Ok(cred_enc) = state.vault.encrypt(&created.id.to_string())
+    {
+        let _ = state
+            .db
+            .bind_user_inbounds(created.id, &req.inbound_ids, &cred_enc)
+            .await;
+    }
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn bulk_user_action(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<BulkUserActionRequest>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    for id in req.ids {
+        match req.action.as_str() {
+            "enable" => {
+                let _ = state.db.update_user_status(id, "active").await?;
+            }
+            "disable" => {
+                let _ = state.db.update_user_status(id, "disabled").await?;
+            }
+            "reset_traffic" => {
+                let _ = state.db.reset_user_traffic(id).await?;
+            }
+            "delete" => {
+                let _ = state.db.delete_subscription(id).await?;
+            }
+            other => {
+                return Err(ApiError::BadRequest(format!("unknown bulk action: {other}")));
+            }
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_presets(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<PlanPresetRecord>>, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    Ok(Json(state.db.list_plan_presets().await?))
+}
+
+pub async fn create_preset(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreatePlanPresetRequest>,
+) -> Result<(StatusCode, Json<PlanPresetRecord>), ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if req.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("preset name is required".to_owned()));
+    }
+    let created = state.db.create_plan_preset(&req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn delete_preset(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if !state.db.delete_plan_preset(id).await? {
+        return Err(ApiError::NotFound("preset not found".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_reseller_quotas(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<ResellerQuotaView>>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    Ok(Json(state.db.list_reseller_quotas().await?))
+}
+
+pub async fn upsert_reseller_quota(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<UpsertResellerQuotaRequest>,
+) -> Result<Json<ResellerQuotaView>, ApiError> {
+    auth.require_role(AdminRole::SuperAdmin)?;
+    Ok(Json(state.db.upsert_reseller_quota(&req).await?))
+}
+
+pub async fn list_notification_channels(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<NotificationChannelView>>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    Ok(Json(state.db.list_notification_channels().await?))
+}
+
+pub async fn create_notification_channel(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateNotificationChannelRequest>,
+) -> Result<(StatusCode, Json<NotificationChannelView>), ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if req.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("channel name is required".to_owned()));
+    }
+    if !matches!(req.channel_type.as_str(), "discord" | "webhook") {
+        return Err(ApiError::BadRequest(
+            "supported channel types are 'discord' and 'webhook'".to_owned(),
+        ));
+    }
+    let enc = state
+        .vault
+        .encrypt(&req.config_json)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let created = state
+        .db
+        .create_notification_channel(&req.name, &req.channel_type, &enc, &req.events_json)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn delete_notification_channel(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if !state.db.delete_notification_channel(id).await? {
+        return Err(ApiError::NotFound("notification channel not found".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn test_notification_channel(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let (ch_type, cfg_enc) = state
+        .db
+        .get_notification_channel_secret(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("notification channel not found".to_owned()))?;
+    let cfg_json = state
+        .vault
+        .decrypt(&cfg_enc)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    dispatch_notification(
+        &ch_type,
+        &cfg_json,
+        "Test Alert",
+        &format!("Triggered by {}", auth.admin.username),
+    )
+    .await
+    .map_err(ApiError::BadRequest)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_nodes(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+) -> Result<Json<Vec<NodeRecord>>, ApiError> {
+    Ok(Json(state.db.list_nodes().await?))
+}
+
+pub async fn create_node(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateNodeRequest>,
+) -> Result<(StatusCode, Json<NodeRecord>), ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if req.name.trim().is_empty() || req.address.trim().is_empty() {
+        return Err(ApiError::BadRequest("node name and address are required".to_owned()));
+    }
+    let created = state.db.create_node(&req).await?;
+    state.events.publish_alert(
+        AlertSeverity::Info,
+        "Node Registered",
+        format!("Edge node '{}' ({}) added to fleet", created.name, created.address),
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn delete_node(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if !state.db.delete_node(id).await? {
+        return Err(ApiError::NotFound(
+            "node not found or local primary node cannot be deleted".to_owned(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn agent_heartbeat(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<AgentHeartbeatRequest>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let updated = state.db.touch_node_heartbeat(&req.node_name).await?;
+    if !updated {
+        return Err(ApiError::NotFound("node not registered".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn trace_route(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+    Json(req): Json<RouteTraceRequest>,
+) -> Result<Json<RouteTraceResponse>, ApiError> {
+    let rules = state.db.list_routing_rules().await?;
+    let outbounds = state.db.list_outbounds().await?;
+    let default_tag = outbounds
+        .iter()
+        .find(|o| o.is_default)
+        .map_or_else(|| "direct".to_owned(), |o| o.tag.clone());
+
+    let domain = req.domain.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let ip = req.ip.as_deref().unwrap_or("").trim();
+    let proto = req.protocol.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+
+    for rule in rules.into_iter().filter(|r| r.is_enabled) {
+        let m: Value = serde_json::from_str(&rule.match_json).unwrap_or(Value::Null);
+        if !domain.is_empty()
+            && let Some(suffixes) = m.get("domain_suffix").and_then(Value::as_array)
+            && suffixes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| domain.ends_with(&s.to_ascii_lowercase()))
+        {
+            return Ok(Json(RouteTraceResponse {
+                matched_rule_name: Some(rule.name),
+                matched_priority: Some(rule.priority),
+                outbound_tag: rule.outbound_tag,
+                reason: format!("Matched domain_suffix rule for '{domain}'"),
+            }));
+        }
+        if !ip.is_empty()
+            && let Some(cidrs) = m.get("ip_cidr").and_then(Value::as_array)
+            && cidrs.iter().filter_map(Value::as_str).any(|c| {
+                let prefix = c.split('/').next().unwrap_or("");
+                !prefix.is_empty() && ip.starts_with(prefix.trim_end_matches('0').trim_end_matches('.'))
+            })
+        {
+            return Ok(Json(RouteTraceResponse {
+                matched_rule_name: Some(rule.name),
+                matched_priority: Some(rule.priority),
+                outbound_tag: rule.outbound_tag,
+                reason: format!("Matched ip_cidr rule for '{ip}'"),
+            }));
+        }
+        if !proto.is_empty()
+            && let Some(protos) = m.get("protocol").and_then(Value::as_array)
+            && protos
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|p| p.eq_ignore_ascii_case(&proto))
+        {
+            return Ok(Json(RouteTraceResponse {
+                matched_rule_name: Some(rule.name),
+                matched_priority: Some(rule.priority),
+                outbound_tag: rule.outbound_tag,
+                reason: format!("Matched sniffed protocol '{proto}'"),
+            }));
+        }
+    }
+
+    Ok(Json(RouteTraceResponse {
+        matched_rule_name: None,
+        matched_priority: None,
+        outbound_tag: default_tag,
+        reason: "No explicit rule matched; fell through to default final outbound".to_owned(),
+    }))
+}
+
+pub async fn list_firewall_bans(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<FirewallBanRecord>>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    Ok(Json(state.db.list_firewall_bans().await?))
+}
+
+fn validate_ip_or_cidr(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: std::net::IpAddr = ip_part
+            .parse()
+            .map_err(|_| ApiError::BadRequest("invalid IP address in CIDR".to_owned()))?;
+        let prefix: u8 = prefix_part
+            .parse()
+            .map_err(|_| ApiError::BadRequest("invalid CIDR prefix length".to_owned()))?;
+        let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix > max_prefix {
+            return Err(ApiError::BadRequest("CIDR prefix out of range".to_owned()));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip: std::net::IpAddr = trimmed
+            .parse()
+            .map_err(|_| ApiError::BadRequest("ip_address must be a valid IPv4/IPv6 address or CIDR".to_owned()))?;
+        Ok(ip.to_string())
+    }
+}
+
+pub async fn create_firewall_ban(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateFirewallBanRequest>,
+) -> Result<(StatusCode, Json<FirewallBanRecord>), ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let normalized_ip = validate_ip_or_cidr(&req.ip_address)?;
+    let expires_at = req
+        .ttl_minutes
+        .filter(|&m| m > 0)
+        .map(|m| Utc::now() + Duration::minutes(i64::from(m)));
+    let created = state
+        .db
+        .create_firewall_ban(&normalized_ip, &req.reason, expires_at)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn delete_firewall_ban(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    if !state.db.delete_firewall_ban(id).await? {
+        return Err(ApiError::NotFound("ban record not found".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn nftables_preview(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<NftablesPreviewResponse>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let inbounds = state.db.list_inbounds().await?;
+    let bans = state.db.list_firewall_bans().await?;
+
+    let mut script = String::from(
+        "table inet didvan_guard {\n  chain input {\n    type filter hook input priority 0; policy accept;\n",
+    );
+    for ban in &bans {
+        if let Ok(clean) = validate_ip_or_cidr(&ban.ip_address) {
+            let family = if clean.contains(':') { "ip6" } else { "ip" };
+            let _ = writeln!(script, "    {family} saddr {clean} drop");
+        }
+    }
+    let mut port_count = 0usize;
+    for ib in inbounds.iter().filter(|i| i.is_enabled) {
+        let l4 = if matches!(ib.protocol.as_str(), "hysteria2" | "tuic_v5" | "wireguard" | "amneziawg") {
+            "udp"
+        } else {
+            "tcp"
+        };
+        let _ = writeln!(script, "    {l4} dport {} accept", ib.port);
+        port_count += 1;
+    }
+    script.push_str("  }\n}\n");
+
+    Ok(Json(NftablesPreviewResponse { script, port_count }))
+}
+
+pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let mut sys = System::new();
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+
+    let users_total = state.db.list_users().await.map_or(0, |v| v.len());
+    let inbounds_total = state.db.list_inbounds().await.map_or(0, |v| v.len());
+    let nodes = state.db.list_nodes().await.unwrap_or_default();
+    let nodes_online = nodes.iter().filter(|n| n.status == "online").count();
+    let active_bans = state.db.list_firewall_bans().await.map_or(0, |v| v.len());
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# TYPE didvan_host_cpu_percent gauge");
+    let _ = writeln!(out, "didvan_host_cpu_percent {:.2}", sys.global_cpu_usage());
+    let _ = writeln!(out, "# TYPE didvan_host_memory_used_bytes gauge");
+    let _ = writeln!(out, "didvan_host_memory_used_bytes {}", sys.used_memory());
+    let _ = writeln!(out, "# TYPE didvan_users_total gauge");
+    let _ = writeln!(out, "didvan_users_total {users_total}");
+    let _ = writeln!(out, "# TYPE didvan_inbounds_total gauge");
+    let _ = writeln!(out, "didvan_inbounds_total {inbounds_total}");
+    let _ = writeln!(out, "# TYPE didvan_nodes_online gauge");
+    let _ = writeln!(out, "didvan_nodes_online {nodes_online}");
+    let _ = writeln!(out, "# TYPE didvan_active_bans gauge");
+    let _ = writeln!(out, "didvan_active_bans {active_bans}");
+
+    let mut resp = out.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}

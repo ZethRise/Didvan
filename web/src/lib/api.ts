@@ -1,0 +1,732 @@
+export type AdminRole = "read_only" | "reseller" | "admin" | "super_admin";
+
+export interface AdminView {
+  id: string;
+  username: string;
+  role: AdminRole;
+  totp_enabled: boolean;
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  admin: AdminView | null;
+  csrf_token: string | null;
+  panel_path: string;
+  version: string;
+}
+
+export interface LoginResponse {
+  admin: AdminView;
+  csrf_token: string;
+  requires_totp: boolean;
+}
+
+export interface TotpEnrollResponse {
+  secret_base32: string;
+  otpauth_uri: string;
+  recovery_codes: string[];
+}
+
+export interface AuditLogEntry {
+  id: number;
+  admin_id: string | null;
+  admin_username: string | null;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  ip_address: string;
+  details_json: string;
+  created_at: string;
+}
+
+export type SupervisorState = "stopped" | "starting" | "running" | "crashed" | "not_installed";
+
+export interface ZurvanHealthInfo {
+  status: string;
+  version: string;
+  uptime_secs: number;
+  active_connections: number;
+  dynamic_users: number;
+  generation: number;
+}
+
+export interface ZurvanStatusResponse {
+  supervisor_state: SupervisorState;
+  binary_path: string;
+  config_path: string;
+  api_url: string;
+  pid: number | null;
+  restart_count: number;
+  last_error: string | null;
+  health: ZurvanHealthInfo | null;
+}
+
+export interface CliCommandOutput {
+  success: boolean;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+}
+
+export interface HostMetricsSnapshot {
+  timestamp: string;
+  cpu_usage_percent: number;
+  cpu_brand: string;
+  cpu_physical_cores: number;
+  cpu_logical_cores: number;
+  cpu_freq_mhz: number;
+  cpu_arch: string;
+  memory_used_bytes: number;
+  memory_total_bytes: number;
+  swap_used_bytes: number;
+  swap_total_bytes: number;
+  load_one: number;
+  load_five: number;
+  load_fifteen: number;
+  net_rx_bytes_per_sec: number;
+  net_tx_bytes_per_sec: number;
+  uptime_secs: number;
+  open_fds: number;
+}
+
+export interface ZurvanMetricsSnapshot {
+  timestamp: string;
+  supervisor_state: SupervisorState;
+  active_connections: number;
+  dynamic_users: number;
+  generation: number;
+  total_bytes_up: number;
+  total_bytes_down: number;
+}
+
+export interface StreamLogEntry {
+  timestamp: string;
+  level: string;
+  source: string;
+  message: string;
+}
+
+export interface AlertEvent {
+  timestamp: string;
+  severity: "info" | "warning" | "critical";
+  title: string;
+  message: string;
+}
+
+export type WsServerEvent =
+  | { type: "host_metrics"; payload: HostMetricsSnapshot }
+  | { type: "zurvan_metrics"; payload: ZurvanMetricsSnapshot }
+  | { type: "log"; payload: StreamLogEntry }
+  | { type: "alert"; payload: AlertEvent }
+  | { type: "heartbeat"; payload: { timestamp: string } };
+
+let csrfTokenCache = "";
+
+export function setCsrfToken(token: string | null) {
+  csrfTokenCache = token ?? "";
+}
+
+export function getCsrfToken(): string {
+  return csrfTokenCache;
+}
+
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (!headers.has("content-type") && init.body) {
+    headers.set("content-type", "application/json");
+  }
+  if (csrfTokenCache && init.method && init.method !== "GET") {
+    headers.set("x-csrf-token", csrfTokenCache);
+  }
+
+  const resp = await fetch(`/api/v1${path}`, {
+    ...init,
+    credentials: "include",
+    headers,
+  });
+
+  if (!resp.ok) {
+    let message = `HTTP ${resp.status}`;
+    try {
+      const err = (await resp.json()) as { message?: string };
+      if (err.message) message = err.message;
+    } catch {
+      const txt = await resp.text();
+      if (txt) message = txt;
+    }
+    throw new Error(message);
+  }
+
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  return (await resp.json()) as T;
+}
+
+export const api = {
+  authStatus: () => apiFetch<AuthStatusResponse>("/auth/status"),
+  setup: (username: string, password: string) =>
+    apiFetch<LoginResponse>("/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  login: (username: string, password: string, totp_code?: string) =>
+    apiFetch<LoginResponse>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password, totp_code: totp_code || null }),
+    }),
+  logout: () => apiFetch<void>("/auth/logout", { method: "POST" }),
+  enrollTotp: () => apiFetch<TotpEnrollResponse>("/auth/2fa/enroll", { method: "POST" }),
+  verifyTotp: (code: string) =>
+    apiFetch<void>("/auth/2fa/verify", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  disableTotp: () => apiFetch<void>("/auth/2fa/disable", { method: "POST" }),
+  listAdmins: () => apiFetch<AdminView[]>("/admins"),
+  createAdmin: (username: string, password: string, role: AdminRole) =>
+    apiFetch<AdminView>("/admins", {
+      method: "POST",
+      body: JSON.stringify({ username, password, role }),
+    }),
+  deleteAdmin: (id: string) => apiFetch<void>(`/admins/${id}`, { method: "DELETE" }),
+  auditLogs: (limit = 50) => apiFetch<AuditLogEntry[]>(`/audit-logs?limit=${limit}`),
+  zurvanStatus: () => apiFetch<ZurvanStatusResponse>("/zurvan/status"),
+  zurvanStart: () => apiFetch<ZurvanStatusResponse>("/zurvan/start", { method: "POST" }),
+  zurvanStop: () => apiFetch<ZurvanStatusResponse>("/zurvan/stop", { method: "POST" }),
+  zurvanRestart: () => apiFetch<ZurvanStatusResponse>("/zurvan/restart", { method: "POST" }),
+  zurvanDoctor: () => apiFetch<CliCommandOutput>("/zurvan/doctor"),
+  zurvanKeygen: () => apiFetch<CliCommandOutput>("/zurvan/keygen", { method: "POST" }),
+  zurvanRealityCheck: (target: string) =>
+    apiFetch<CliCommandOutput>("/zurvan/reality-check", {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
+};
+
+export interface InboundRecord {
+  id: string;
+  node_id: string;
+  tag: string;
+  protocol: string;
+  listen: string;
+  port: number;
+  settings_json: string;
+  tls_json: string;
+  transport_json: string;
+  sniff_enabled: boolean;
+  is_enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertInboundRequest {
+  tag: string;
+  protocol: string;
+  listen: string;
+  port: number;
+  settings_json: string;
+  tls_json: string;
+  transport_json: string;
+  sniff_enabled: boolean;
+  is_enabled: boolean;
+}
+
+export interface OutboundRecord {
+  id: string;
+  node_id: string;
+  tag: string;
+  protocol: string;
+  settings_json: string;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertOutboundRequest {
+  tag: string;
+  protocol: string;
+  settings_json: string;
+  is_default: boolean;
+}
+
+export interface CertificateView {
+  id: string;
+  domain: string;
+  provider: string;
+  expires_at: string;
+  auto_renew: boolean;
+  created_at: string;
+}
+
+export interface RuleSetRecord {
+  id: string;
+  tag: string;
+  source_type: string;
+  source_url: string | null;
+  local_path: string;
+  format: string;
+  rule_count: number;
+  updated_at: string;
+}
+
+export interface RoutingRuleRecord {
+  id: string;
+  node_id: string;
+  priority: number;
+  name: string;
+  match_json: string;
+  outbound_tag: string;
+  is_enabled: boolean;
+  created_at: string;
+}
+
+export interface DnsServerEntry {
+  tag: string;
+  address: string;
+  detour: string | null;
+}
+
+export interface SplitDnsConfig {
+  servers: DnsServerEntry[];
+  fakeip_enabled: boolean;
+  fakeip_inet4_range: string;
+  fakeip_inet6_range: string;
+  cache_capacity: number;
+  edns_client_subnet: string | null;
+}
+
+export interface GeneratedConfigResponse {
+  config_toml: string;
+  inbound_count: number;
+  outbound_count: number;
+  rule_count: number;
+}
+
+export interface ConfigRevisionEntry {
+  id: number;
+  generation: number;
+  summary: string;
+  author_admin_id: string | null;
+  created_at: string;
+}
+
+export interface ConfigRevisionDetail {
+  id: number;
+  generation: number;
+  summary: string;
+  config_toml: string;
+  author_admin_id: string | null;
+  created_at: string;
+}
+
+export interface SubscriptionProfile {
+  id: string;
+  username: string;
+  email: string | null;
+  status: string;
+  traffic_limit_bytes: number;
+  traffic_used_bytes: number;
+  expire_at: string | null;
+  ip_limit: number;
+  sub_token: string;
+  created_at: string;
+}
+
+export interface ShareUriItem {
+  tag: string;
+  protocol: string;
+  uri: string;
+}
+
+export interface PublicSubPortalData {
+  username: string;
+  status: string;
+  traffic_limit_bytes: number;
+  traffic_used_bytes: number;
+  expire_at: string | null;
+  sub_url: string;
+  uris: ShareUriItem[];
+}
+
+export const proxyApi = {
+  listInbounds: () => apiFetch<InboundRecord[]>("/inbounds"),
+  createInbound: (req: UpsertInboundRequest) =>
+    apiFetch<InboundRecord>("/inbounds", { method: "POST", body: JSON.stringify(req) }),
+  updateInbound: (id: string, req: UpsertInboundRequest) =>
+    apiFetch<void>(`/inbounds/${id}`, { method: "PUT", body: JSON.stringify(req) }),
+  deleteInbound: (id: string) => apiFetch<void>(`/inbounds/${id}`, { method: "DELETE" }),
+
+  listOutbounds: () => apiFetch<OutboundRecord[]>("/outbounds"),
+  createOutbound: (req: UpsertOutboundRequest) =>
+    apiFetch<OutboundRecord>("/outbounds", { method: "POST", body: JSON.stringify(req) }),
+  deleteOutbound: (id: string) => apiFetch<void>(`/outbounds/${id}`, { method: "DELETE" }),
+
+  listCertificates: () => apiFetch<CertificateView[]>("/certificates"),
+  createCertificate: (req: {
+    domain: string;
+    provider: string;
+    cert_pem?: string | null;
+    key_pem?: string | null;
+    auto_renew: boolean;
+  }) => apiFetch<CertificateView>("/certificates", { method: "POST", body: JSON.stringify(req) }),
+  deleteCertificate: (id: string) => apiFetch<void>(`/certificates/${id}`, { method: "DELETE" }),
+
+  listRuleSets: () => apiFetch<RuleSetRecord[]>("/rule-sets"),
+  createRuleSet: (req: {
+    tag: string;
+    source_type: string;
+    source_url?: string | null;
+    format: string;
+    raw_rules?: string | null;
+  }) => apiFetch<RuleSetRecord>("/rule-sets", { method: "POST", body: JSON.stringify(req) }),
+  deleteRuleSet: (id: string) => apiFetch<void>(`/rule-sets/${id}`, { method: "DELETE" }),
+
+  listRoutingRules: () => apiFetch<RoutingRuleRecord[]>("/routing-rules"),
+  createRoutingRule: (req: {
+    priority: number;
+    name: string;
+    match_json: string;
+    outbound_tag: string;
+    is_enabled: boolean;
+  }) => apiFetch<RoutingRuleRecord>("/routing-rules", { method: "POST", body: JSON.stringify(req) }),
+  deleteRoutingRule: (id: string) => apiFetch<void>(`/routing-rules/${id}`, { method: "DELETE" }),
+
+  getDns: () => apiFetch<SplitDnsConfig>("/dns"),
+  updateDns: (cfg: SplitDnsConfig) =>
+    apiFetch<SplitDnsConfig>("/dns", { method: "PUT", body: JSON.stringify(cfg) }),
+
+  synthesizeConfig: () => apiFetch<GeneratedConfigResponse>("/config/synthesize"),
+  reloadConfig: (config_toml: string, summary?: string) =>
+    apiFetch<CliCommandOutput>("/zurvan/reload", {
+      method: "POST",
+      body: JSON.stringify({ config_toml, summary: summary ?? null }),
+    }),
+  listRevisions: () => apiFetch<ConfigRevisionEntry[]>("/zurvan/revisions"),
+  getRevisionDetail: (id: number) => apiFetch<ConfigRevisionDetail>(`/config/revisions/${id}`),
+  convertLegacy: (source_format: string, raw_config: string) =>
+    apiFetch<CliCommandOutput>("/config/convert", {
+      method: "POST",
+      body: JSON.stringify({ source_format, raw_config }),
+    }),
+
+  listSubscriptions: () => apiFetch<SubscriptionProfile[]>("/subscriptions"),
+  createSubscription: (req: {
+    username: string;
+    email?: string | null;
+    traffic_limit_gb: number;
+    expire_days?: number | null;
+    ip_limit: number;
+  }) => apiFetch<SubscriptionProfile>("/subscriptions", { method: "POST", body: JSON.stringify(req) }),
+  deleteSubscription: (id: string) => apiFetch<void>(`/subscriptions/${id}`, { method: "DELETE" }),
+  subscriptionUris: (token: string) => apiFetch<ShareUriItem[]>(`/subscriptions/${token}/uris`),
+  publicPortal: (token: string) => apiFetch<PublicSubPortalData>(`/public/sub/${token}`),
+};
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  email: string | null;
+  status: string;
+  traffic_limit_bytes: number;
+  traffic_used_bytes: number;
+  expire_at: string | null;
+  on_hold_duration_secs: number | null;
+  ip_limit: number;
+  sub_token: string;
+  reset_strategy: string;
+  owner_admin_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanPresetRecord {
+  id: string;
+  name: string;
+  traffic_limit_gb: number;
+  expire_days: number;
+  ip_limit: number;
+  reset_strategy: string;
+  created_at: string;
+}
+
+export interface NotificationChannelView {
+  id: string;
+  name: string;
+  channel_type: string;
+  events_json: string;
+  is_enabled: boolean;
+  created_at: string;
+}
+
+export interface NodeRecord {
+  id: string;
+  name: string;
+  address: string;
+  api_port: number;
+  is_local: boolean;
+  status: string;
+  tags_json: string;
+  country_code: string | null;
+  lat: number | null;
+  lon: number | null;
+  last_seen_at: string | null;
+  created_at: string;
+}
+
+export interface RouteTraceResponse {
+  matched_rule_name: string | null;
+  matched_priority: number | null;
+  outbound_tag: string;
+  reason: string;
+}
+
+export interface FirewallBanRecord {
+  id: string;
+  ip_address: string;
+  reason: string;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface NftablesPreviewResponse {
+  script: string;
+  port_count: number;
+}
+
+export const opsApi = {
+  listUsers: () => apiFetch<UserRecord[]>("/users"),
+  createUser: (req: {
+    username: string;
+    email?: string | null;
+    traffic_limit_gb: number;
+    expire_days?: number | null;
+    on_hold_days?: number | null;
+    ip_limit: number;
+    reset_strategy: string;
+    inbound_ids?: string[];
+  }) => apiFetch<UserRecord>("/users", { method: "POST", body: JSON.stringify(req) }),
+  bulkUserAction: (ids: string[], action: string) =>
+    apiFetch<void>("/users/bulk", { method: "POST", body: JSON.stringify({ ids, action }) }),
+
+  listPresets: () => apiFetch<PlanPresetRecord[]>("/presets"),
+  createPreset: (req: {
+    name: string;
+    traffic_limit_gb: number;
+    expire_days: number;
+    ip_limit: number;
+    reset_strategy: string;
+  }) => apiFetch<PlanPresetRecord>("/presets", { method: "POST", body: JSON.stringify(req) }),
+  deletePreset: (id: string) => apiFetch<void>(`/presets/${id}`, { method: "DELETE" }),
+
+  listNotifications: () => apiFetch<NotificationChannelView[]>("/notifications"),
+  createNotification: (req: {
+    name: string;
+    channel_type: string;
+    config_json: string;
+    events_json: string;
+  }) =>
+    apiFetch<NotificationChannelView>("/notifications", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  deleteNotification: (id: string) => apiFetch<void>(`/notifications/${id}`, { method: "DELETE" }),
+  testNotification: (id: string) => apiFetch<void>(`/notifications/${id}/test`, { method: "POST" }),
+
+  listNodes: () => apiFetch<NodeRecord[]>("/nodes"),
+  createNode: (req: {
+    name: string;
+    address: string;
+    api_port: number;
+    tags: string[];
+    country_code?: string | null;
+    lat?: number | null;
+    lon?: number | null;
+  }) => apiFetch<NodeRecord>("/nodes", { method: "POST", body: JSON.stringify(req) }),
+  deleteNode: (id: string) => apiFetch<void>(`/nodes/${id}`, { method: "DELETE" }),
+
+  traceRoute: (req: { domain?: string | null; ip?: string | null; protocol?: string | null }) =>
+    apiFetch<RouteTraceResponse>("/diagnostics/route-trace", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  listBans: () => apiFetch<FirewallBanRecord[]>("/firewall/bans"),
+  createBan: (req: { ip_address: string; reason: string; ttl_minutes?: number | null }) =>
+    apiFetch<FirewallBanRecord>("/firewall/bans", { method: "POST", body: JSON.stringify(req) }),
+  deleteBan: (id: string) => apiFetch<void>(`/firewall/bans/${id}`, { method: "DELETE" }),
+  nftablesPreview: () => apiFetch<NftablesPreviewResponse>("/firewall/nftables-preview"),
+};
+
+export interface ApiKeyView {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scope: string;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface CreateApiKeyResponse {
+  key: ApiKeyView;
+  raw_token: string;
+}
+
+export interface BackupSnapshotRecord {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  destination: string;
+  created_at: string;
+}
+
+export interface CreateBackupResponse {
+  snapshot: BackupSnapshotRecord;
+  encrypted_payload: string;
+}
+
+export interface PanelMigrateResponse {
+  imported_users: number;
+  imported_inbounds: number;
+}
+
+export interface SystemVersionResponse {
+  didvan_version: string;
+  zurvan_version: string;
+  rust_edition: string;
+  target_arch: string;
+  database_engine: string;
+}
+
+export interface PanelSettingsView {
+  listen_host: string;
+  listen_port: number;
+  panel_path: string;
+  ip_allowlist: string;
+  https_enabled: boolean;
+  tls_mode: string;
+  tls_domain: string;
+  acme_email: string;
+  acme_challenge: string;
+  tls_cert_path: string;
+  tls_key_path: string;
+  tls_expires_at: string | null;
+  secure_cookies: boolean;
+  restart_required: boolean;
+  updated_at: string;
+}
+
+export interface UpdatePanelSettingsRequest {
+  listen_host: string;
+  listen_port: number;
+  panel_path: string;
+  ip_allowlist: string;
+  https_enabled: boolean;
+  tls_mode: string;
+  tls_domain: string;
+  acme_email: string;
+  acme_challenge: string;
+  tls_cert_path: string;
+  tls_key_path: string;
+  secure_cookies: boolean;
+}
+
+export interface IssueTlsCertResponse {
+  mode: string;
+  domain: string;
+  cert_path: string;
+  key_path: string;
+  expires_at: string;
+  message: string;
+}
+
+export interface PanelRestartResponse {
+  scheduled: boolean;
+  target_url: string;
+  message: string;
+}
+
+export interface BackupScheduleView {
+  enabled: boolean;
+  interval_hours: number;
+  retention_count: number;
+  local_dir: string;
+  s3_endpoint: string;
+  s3_bucket: string;
+  has_s3_credentials: boolean;
+  last_run_at: string | null;
+  last_status: string;
+  updated_at: string;
+}
+
+export interface UpdateBackupScheduleRequest {
+  enabled: boolean;
+  interval_hours: number;
+  retention_count: number;
+  local_dir: string;
+  s3_endpoint: string;
+  s3_bucket: string;
+  s3_access_key?: string | null;
+  s3_secret_key?: string | null;
+}
+
+export interface RestoreBackupResponse {
+  restored_inbounds: number;
+  restored_outbounds: number;
+  restored_rules: number;
+  restored_users: number;
+  restored_nodes: number;
+  restored_presets: number;
+}
+
+export const systemApi = {
+  getPanelSettings: () => apiFetch<PanelSettingsView>("/system/settings"),
+  updatePanelSettings: (req: UpdatePanelSettingsRequest) =>
+    apiFetch<PanelSettingsView>("/system/settings", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  issueTlsCert: (req: {
+    mode: string;
+    domain: string;
+    acme_email?: string | null;
+    acme_challenge?: string | null;
+  }) =>
+    apiFetch<IssueTlsCertResponse>("/system/tls/issue", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  restartPanel: () => apiFetch<PanelRestartResponse>("/system/restart", { method: "POST" }),
+  listApiKeys: () => apiFetch<ApiKeyView[]>("/system/api-keys"),
+  createApiKey: (name: string, scope: string) =>
+    apiFetch<CreateApiKeyResponse>("/system/api-keys", {
+      method: "POST",
+      body: JSON.stringify({ name, scope }),
+    }),
+  deleteApiKey: (id: string) => apiFetch<void>(`/system/api-keys/${id}`, { method: "DELETE" }),
+  listBackups: () => apiFetch<BackupSnapshotRecord[]>("/system/backups"),
+  createBackup: () => apiFetch<CreateBackupResponse>("/system/backups", { method: "POST" }),
+  getBackupSchedule: () => apiFetch<BackupScheduleView>("/system/backups/schedule"),
+  updateBackupSchedule: (req: UpdateBackupScheduleRequest) =>
+    apiFetch<BackupScheduleView>("/system/backups/schedule", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
+  restoreBackup: (encrypted_payload: string) =>
+    apiFetch<RestoreBackupResponse>("/system/backups/restore", {
+      method: "POST",
+      body: JSON.stringify({ encrypted_payload }),
+    }),
+  migratePanel: (source_panel: string, payload_json: string) =>
+    apiFetch<PanelMigrateResponse>("/system/migrate", {
+      method: "POST",
+      body: JSON.stringify({ source_panel, payload_json }),
+    }),
+  version: () => apiFetch<SystemVersionResponse>("/system/version"),
+};

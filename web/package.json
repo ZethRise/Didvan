@@ -1,0 +1,46 @@
+{
+  "name": "didvan-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.9.0",
+    "@formkit/auto-animate": "^0.11.0",
+    "@monaco-editor/react": "^4.7.0",
+    "@number-flow/react": "^0.6.2",
+    "@radix-ui/react-select": "^2.4.4",
+    "@tanstack/react-query": "^5.74.0",
+    "@tanstack/react-router": "^1.114.0",
+    "@tanstack/react-table": "^9.3.1",
+    "@xyflow/react": "^13.0.3",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cmdk": "^1.1.1",
+    "cobe": "^2.1.0",
+    "echarts": "^6.1.0",
+    "lucide-react": "^0.487.0",
+    "motion": "^15.0.1",
+    "qrcode.react": "^4.2.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-resizable-panels": "^2.1.7",
+    "sonner": "^2.0.3",
+    "tailwind-merge": "^3.2.0",
+    "vaul": "^1.1.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

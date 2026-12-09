@@ -1,0 +1,12 @@
+target/
+web/node_modules/
+web/dist/
+*.db
+*.db-shm
+*.db-wal
+zurvan.toml
+certs/
+backups/
+.agents/
+.env
+.DS_Store

@@ -1,0 +1,21 @@
+[Unit]
+Description=Didvan Proxy Control Plane for Zurvan Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/didvan-server
+EnvironmentFile=-/etc/didvan/didvan.env
+Environment=DIDVAN_DATABASE_URL=sqlite:///var/lib/didvan/didvan.db
+Environment=DIDVAN_ZURVAN_BIN=/usr/local/bin/zurvan
+Environment=DIDVAN_ZURVAN_CONFIG=/etc/zurvan/config.toml
+StateDirectory=didvan
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/didvan /etc/zurvan /etc/didvan
+
+[Install]
+WantedBy=multi-user.target

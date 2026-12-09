@@ -1,0 +1,19 @@
+[package]
+name = "didvan-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+didvan-shared.workspace = true
+didvan-zurvan.workspace = true
+reqwest.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

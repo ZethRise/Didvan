@@ -1,0 +1,593 @@
+use chrono::{DateTime, Utc};
+use didvan_shared::{
+    CertificateView, ConfigRevisionDetail, InboundRecord, OutboundRecord, RoutingRuleRecord,
+    RuleSetRecord, SubscriptionProfile, UpsertInboundRequest, UpsertOutboundRequest,
+    UpsertRoutingRuleRequest,
+};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::{Database, DbError, parse_dt, parse_uuid};
+
+impl Database {
+    pub async fn ensure_local_node(&self) -> Result<Uuid, DbError> {
+        let existing = sqlx::query("SELECT id FROM nodes WHERE is_local = 1 LIMIT 1")
+            .fetch_optional(self.pool())
+            .await?;
+        if let Some(row) = existing {
+            let id_str: String = row.try_get("id")?;
+            return parse_uuid(&id_str);
+        }
+
+        let id = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO nodes (id, name, address, api_port, is_local, status, tags_json, created_at) \
+             VALUES (?1, 'local-primary', '127.0.0.1', 9090, 1, 'online', '[\"primary\"]', ?2)",
+        )
+        .bind(id.to_string())
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+
+        let direct_id = Uuid::new_v4();
+        let block_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT OR IGNORE INTO outbounds (id, node_id, tag, protocol, settings_json, is_default, created_at, updated_at) \
+             VALUES (?1, ?2, 'direct', 'direct', '{}', 1, ?3, ?3), (?4, ?2, 'block', 'block', '{}', 0, ?3, ?3)",
+        )
+        .bind(direct_id.to_string())
+        .bind(id.to_string())
+        .bind(&now)
+        .bind(block_id.to_string())
+        .execute(self.pool())
+        .await?;
+
+        Ok(id)
+    }
+
+    pub async fn list_inbounds(&self) -> Result<Vec<InboundRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, node_id, tag, protocol, listen, port, settings_json, tls_json, \
+             transport_json, sniff_enabled, is_enabled, created_at, updated_at \
+             FROM inbounds ORDER BY created_at DESC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_inbound_row).collect()
+    }
+
+    pub async fn has_port_conflict(&self, port: u16, exclude_id: Option<Uuid>) -> Result<bool, DbError> {
+        let row = if let Some(ex) = exclude_id {
+            sqlx::query("SELECT COUNT(*) as cnt FROM inbounds WHERE port = ?1 AND is_enabled = 1 AND id != ?2")
+                .bind(i64::from(port))
+                .bind(ex.to_string())
+                .fetch_one(self.pool())
+                .await?
+        } else {
+            sqlx::query("SELECT COUNT(*) as cnt FROM inbounds WHERE port = ?1 AND is_enabled = 1")
+                .bind(i64::from(port))
+                .fetch_one(self.pool())
+                .await?
+        };
+        let cnt: i64 = row.try_get("cnt")?;
+        Ok(cnt > 0)
+    }
+
+    pub async fn create_inbound(
+        &self,
+        node_id: Uuid,
+        req: &UpsertInboundRequest,
+    ) -> Result<InboundRecord, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO inbounds (id, node_id, tag, protocol, listen, port, settings_json, tls_json, \
+             transport_json, sniff_enabled, is_enabled, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        )
+        .bind(id.to_string())
+        .bind(node_id.to_string())
+        .bind(req.tag.trim())
+        .bind(req.protocol.trim())
+        .bind(req.listen.trim())
+        .bind(i64::from(req.port))
+        .bind(&req.settings_json)
+        .bind(&req.tls_json)
+        .bind(&req.transport_json)
+        .bind(i64::from(req.sniff_enabled))
+        .bind(i64::from(req.is_enabled))
+        .bind(&now_str)
+        .execute(self.pool())
+        .await?;
+
+        Ok(InboundRecord {
+            id,
+            node_id,
+            tag: req.tag.trim().to_owned(),
+            protocol: req.protocol.trim().to_owned(),
+            listen: req.listen.trim().to_owned(),
+            port: req.port,
+            settings_json: req.settings_json.clone(),
+            tls_json: req.tls_json.clone(),
+            transport_json: req.transport_json.clone(),
+            sniff_enabled: req.sniff_enabled,
+            is_enabled: req.is_enabled,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub async fn update_inbound(
+        &self,
+        id: Uuid,
+        req: &UpsertInboundRequest,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE inbounds SET tag = ?1, protocol = ?2, listen = ?3, port = ?4, \
+             settings_json = ?5, tls_json = ?6, transport_json = ?7, sniff_enabled = ?8, \
+             is_enabled = ?9, updated_at = ?10 WHERE id = ?11",
+        )
+        .bind(req.tag.trim())
+        .bind(req.protocol.trim())
+        .bind(req.listen.trim())
+        .bind(i64::from(req.port))
+        .bind(&req.settings_json)
+        .bind(&req.tls_json)
+        .bind(&req.transport_json)
+        .bind(i64::from(req.sniff_enabled))
+        .bind(i64::from(req.is_enabled))
+        .bind(&now)
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_inbound(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM inbounds WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_outbounds(&self) -> Result<Vec<OutboundRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, node_id, tag, protocol, settings_json, is_default, created_at, updated_at \
+             FROM outbounds ORDER BY is_default DESC, created_at ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_outbound_row).collect()
+    }
+
+    pub async fn create_outbound(
+        &self,
+        node_id: Uuid,
+        req: &UpsertOutboundRequest,
+    ) -> Result<OutboundRecord, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        if req.is_default {
+            sqlx::query("UPDATE outbounds SET is_default = 0 WHERE node_id = ?1")
+                .bind(node_id.to_string())
+                .execute(self.pool())
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO outbounds (id, node_id, tag, protocol, settings_json, is_default, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        )
+        .bind(id.to_string())
+        .bind(node_id.to_string())
+        .bind(req.tag.trim())
+        .bind(req.protocol.trim())
+        .bind(&req.settings_json)
+        .bind(i64::from(req.is_default))
+        .bind(&now_str)
+        .execute(self.pool())
+        .await?;
+
+        Ok(OutboundRecord {
+            id,
+            node_id,
+            tag: req.tag.trim().to_owned(),
+            protocol: req.protocol.trim().to_owned(),
+            settings_json: req.settings_json.clone(),
+            is_default: req.is_default,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub async fn delete_outbound(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM outbounds WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_certificates(&self) -> Result<Vec<CertificateView>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, domain, provider, expires_at, auto_renew, created_at \
+             FROM certificates ORDER BY created_at DESC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_cert_row).collect()
+    }
+
+    pub async fn create_certificate(
+        &self,
+        domain: &str,
+        provider: &str,
+        cert_pem_enc: &str,
+        key_pem_enc: &str,
+        expires_at: DateTime<Utc>,
+        auto_renew: bool,
+    ) -> Result<CertificateView, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO certificates (id, domain, provider, cert_pem_enc, key_pem_enc, expires_at, auto_renew, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(id.to_string())
+        .bind(domain.trim())
+        .bind(provider.trim())
+        .bind(cert_pem_enc)
+        .bind(key_pem_enc)
+        .bind(expires_at.to_rfc3339())
+        .bind(i64::from(auto_renew))
+        .bind(now.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+
+        Ok(CertificateView {
+            id,
+            domain: domain.trim().to_owned(),
+            provider: provider.trim().to_owned(),
+            expires_at,
+            auto_renew,
+            created_at: now,
+        })
+    }
+
+    pub async fn delete_certificate(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM certificates WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_rule_sets(&self) -> Result<Vec<RuleSetRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, tag, source_type, source_url, local_path, format, rule_count, updated_at \
+             FROM rule_sets ORDER BY tag ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_rule_set_row).collect()
+    }
+
+    pub async fn create_rule_set(
+        &self,
+        tag: &str,
+        source_type: &str,
+        source_url: Option<&str>,
+        local_path: &str,
+        format: &str,
+        rule_count: i64,
+    ) -> Result<RuleSetRecord, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO rule_sets (id, tag, source_type, source_url, local_path, format, rule_count, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(id.to_string())
+        .bind(tag.trim())
+        .bind(source_type.trim())
+        .bind(source_url)
+        .bind(local_path)
+        .bind(format)
+        .bind(rule_count)
+        .bind(now.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+
+        Ok(RuleSetRecord {
+            id,
+            tag: tag.trim().to_owned(),
+            source_type: source_type.trim().to_owned(),
+            source_url: source_url.map(str::to_owned),
+            local_path: local_path.to_owned(),
+            format: format.to_owned(),
+            rule_count,
+            updated_at: now,
+        })
+    }
+
+    pub async fn delete_rule_set(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM rule_sets WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_routing_rules(&self) -> Result<Vec<RoutingRuleRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, node_id, priority, name, match_json, outbound_tag, is_enabled, created_at \
+             FROM routing_rules ORDER BY priority ASC, created_at ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_routing_rule_row).collect()
+    }
+
+    pub async fn create_routing_rule(
+        &self,
+        node_id: Uuid,
+        req: &UpsertRoutingRuleRequest,
+    ) -> Result<RoutingRuleRecord, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO routing_rules (id, node_id, priority, name, match_json, outbound_tag, is_enabled, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(id.to_string())
+        .bind(node_id.to_string())
+        .bind(i64::from(req.priority))
+        .bind(req.name.trim())
+        .bind(&req.match_json)
+        .bind(req.outbound_tag.trim())
+        .bind(i64::from(req.is_enabled))
+        .bind(now.to_rfc3339())
+        .execute(self.pool())
+        .await?;
+
+        Ok(RoutingRuleRecord {
+            id,
+            node_id,
+            priority: req.priority,
+            name: req.name.trim().to_owned(),
+            match_json: req.match_json.clone(),
+            outbound_tag: req.outbound_tag.trim().to_owned(),
+            is_enabled: req.is_enabled,
+            created_at: now,
+        })
+    }
+
+    pub async fn delete_routing_rule(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM routing_rules WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_config_revision(&self, id: i64) -> Result<Option<ConfigRevisionDetail>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, generation, summary, config_toml, author_admin_id, created_at \
+             FROM config_revisions WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(self.pool())
+        .await?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let author_str: Option<String> = r.try_get("author_admin_id")?;
+        let created_str: String = r.try_get("created_at")?;
+        Ok(Some(ConfigRevisionDetail {
+            id: r.try_get("id")?,
+            generation: r.try_get("generation")?,
+            summary: r.try_get("summary")?,
+            config_toml: r.try_get("config_toml")?,
+            author_admin_id: author_str.as_deref().map(parse_uuid).transpose()?,
+            created_at: parse_dt(&created_str)?,
+        }))
+    }
+
+    pub async fn list_subscriptions(&self) -> Result<Vec<SubscriptionProfile>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, username, email, status, traffic_limit_bytes, traffic_used_bytes, \
+             expire_at, ip_limit, sub_token, created_at FROM users ORDER BY created_at DESC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_sub_row).collect()
+    }
+
+    pub async fn get_subscription_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<SubscriptionProfile>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, username, email, status, traffic_limit_bytes, traffic_used_bytes, \
+             expire_at, ip_limit, sub_token, created_at FROM users WHERE sub_token = ?1",
+        )
+        .bind(token)
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(|r| parse_sub_row(&r)).transpose()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_subscription(
+        &self,
+        username: &str,
+        email: Option<&str>,
+        traffic_limit_bytes: i64,
+        expire_at: Option<DateTime<Utc>>,
+        ip_limit: i32,
+        sub_token: &str,
+        owner_admin_id: Option<Uuid>,
+    ) -> Result<SubscriptionProfile, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO users (id, username, email, status, traffic_limit_bytes, traffic_used_bytes, \
+             expire_at, ip_limit, sub_token, reset_strategy, owner_admin_id, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'active', ?4, 0, ?5, ?6, ?7, 'none', ?8, ?9, ?9)",
+        )
+        .bind(id.to_string())
+        .bind(username.trim())
+        .bind(email)
+        .bind(traffic_limit_bytes)
+        .bind(expire_at.map(|dt| dt.to_rfc3339()))
+        .bind(i64::from(ip_limit))
+        .bind(sub_token)
+        .bind(owner_admin_id.map(|u| u.to_string()))
+        .bind(&now_str)
+        .execute(self.pool())
+        .await?;
+
+        Ok(SubscriptionProfile {
+            id,
+            username: username.trim().to_owned(),
+            email: email.map(str::to_owned),
+            status: "active".to_owned(),
+            traffic_limit_bytes,
+            traffic_used_bytes: 0,
+            expire_at,
+            ip_limit,
+            sub_token: sub_token.to_owned(),
+            created_at: now,
+        })
+    }
+
+    pub async fn delete_subscription(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM users WHERE id = ?1")
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+fn parse_inbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundRecord, DbError> {
+    let id_str: String = row.try_get("id")?;
+    let node_str: String = row.try_get("node_id")?;
+    let port_i: i64 = row.try_get("port")?;
+    let sniff_i: i64 = row.try_get("sniff_enabled")?;
+    let enabled_i: i64 = row.try_get("is_enabled")?;
+    let created_str: String = row.try_get("created_at")?;
+    let updated_str: String = row.try_get("updated_at")?;
+
+    Ok(InboundRecord {
+        id: parse_uuid(&id_str)?,
+        node_id: parse_uuid(&node_str)?,
+        tag: row.try_get("tag")?,
+        protocol: row.try_get("protocol")?,
+        listen: row.try_get("listen")?,
+        port: u16::try_from(port_i).unwrap_or(443),
+        settings_json: row.try_get("settings_json")?,
+        tls_json: row.try_get("tls_json")?,
+        transport_json: row.try_get("transport_json")?,
+        sniff_enabled: sniff_i != 0,
+        is_enabled: enabled_i != 0,
+        created_at: parse_dt(&created_str)?,
+        updated_at: parse_dt(&updated_str)?,
+    })
+}
+
+fn parse_outbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<OutboundRecord, DbError> {
+    let id_str: String = row.try_get("id")?;
+    let node_str: String = row.try_get("node_id")?;
+    let default_i: i64 = row.try_get("is_default")?;
+    let created_str: String = row.try_get("created_at")?;
+    let updated_str: String = row.try_get("updated_at")?;
+
+    Ok(OutboundRecord {
+        id: parse_uuid(&id_str)?,
+        node_id: parse_uuid(&node_str)?,
+        tag: row.try_get("tag")?,
+        protocol: row.try_get("protocol")?,
+        settings_json: row.try_get("settings_json")?,
+        is_default: default_i != 0,
+        created_at: parse_dt(&created_str)?,
+        updated_at: parse_dt(&updated_str)?,
+    })
+}
+
+fn parse_cert_row(row: &sqlx::sqlite::SqliteRow) -> Result<CertificateView, DbError> {
+    let id_str: String = row.try_get("id")?;
+    let expires_str: String = row.try_get("expires_at")?;
+    let created_str: String = row.try_get("created_at")?;
+    let auto_i: i64 = row.try_get("auto_renew")?;
+
+    Ok(CertificateView {
+        id: parse_uuid(&id_str)?,
+        domain: row.try_get("domain")?,
+        provider: row.try_get("provider")?,
+        expires_at: parse_dt(&expires_str)?,
+        auto_renew: auto_i != 0,
+        created_at: parse_dt(&created_str)?,
+    })
+}
+
+fn parse_rule_set_row(row: &sqlx::sqlite::SqliteRow) -> Result<RuleSetRecord, DbError> {
+    let id_str: String = row.try_get("id")?;
+    let updated_str: String = row.try_get("updated_at")?;
+
+    Ok(RuleSetRecord {
+        id: parse_uuid(&id_str)?,
+        tag: row.try_get("tag")?,
+        source_type: row.try_get("source_type")?,
+        source_url: row.try_get("source_url")?,
+        local_path: row.try_get("local_path")?,
+        format: row.try_get("format")?,
+        rule_count: row.try_get("rule_count")?,
+        updated_at: parse_dt(&updated_str)?,
+    })
+}
+
+fn parse_routing_rule_row(row: &sqlx::sqlite::SqliteRow) -> Result<RoutingRuleRecord, DbError> {
+    let id_str: String = row.try_get("id")?;
+    let node_str: String = row.try_get("node_id")?;
+    let prio_i: i64 = row.try_get("priority")?;
+    let enabled_i: i64 = row.try_get("is_enabled")?;
+    let created_str: String = row.try_get("created_at")?;
+
+    Ok(RoutingRuleRecord {
+        id: parse_uuid(&id_str)?,
+        node_id: parse_uuid(&node_str)?,
+        priority: i32::try_from(prio_i).unwrap_or(100),
+        name: row.try_get("name")?,
+        match_json: row.try_get("match_json")?,
+        outbound_tag: row.try_get("outbound_tag")?,
+        is_enabled: enabled_i != 0,
+        created_at: parse_dt(&created_str)?,
+    })
+}
+
+fn parse_sub_row(row: &sqlx::sqlite::SqliteRow) -> Result<SubscriptionProfile, DbError> {
+    let id_str: String = row.try_get("id")?;
+    let expire_str: Option<String> = row.try_get("expire_at")?;
+    let created_str: String = row.try_get("created_at")?;
+    let ip_limit_i: i64 = row.try_get("ip_limit")?;
+
+    Ok(SubscriptionProfile {
+        id: parse_uuid(&id_str)?,
+        username: row.try_get("username")?,
+        email: row.try_get("email")?,
+        status: row.try_get("status")?,
+        traffic_limit_bytes: row.try_get("traffic_limit_bytes")?,
+        traffic_used_bytes: row.try_get("traffic_used_bytes")?,
+        expire_at: expire_str.as_deref().map(parse_dt).transpose()?,
+        ip_limit: i32::try_from(ip_limit_i).unwrap_or(0),
+        sub_token: row.try_get("sub_token")?,
+        created_at: parse_dt(&created_str)?,
+    })
+}

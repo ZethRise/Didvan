@@ -1,0 +1,16 @@
+[Unit]
+Description=Didvan Edge Node Agent for Zurvan Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/didvan-agent
+Environment=DIDVAN_CONTROLLER_URL=https://controller.example.com:8443
+Environment=DIDVAN_NODE_NAME=edge-01
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

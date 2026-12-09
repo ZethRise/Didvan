@@ -1,0 +1,92 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/didvan-shared",
+    "crates/didvan-db",
+    "crates/didvan-zurvan",
+    "crates/didvan-server",
+    "crates/didvan-agent",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MPL-2.0"
+authors = ["Didvan Contributors"]
+
+[workspace.dependencies]
+didvan-shared = { path = "crates/didvan-shared" }
+didvan-db = { path = "crates/didvan-db" }
+didvan-zurvan = { path = "crates/didvan-zurvan" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "fs", "process"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+tower = { version = "0.5", features = ["util", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "compression-br", "set-header"] }
+futures-util = "0.3"
+rust-embed = { version = "8", features = ["compression", "mime-guess"] }
+mime_guess = "2"
+
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "chrono", "uuid", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ts-rs = { version = "10", features = ["chrono-impl", "uuid-impl"] }
+
+argon2 = "0.5"
+aes-gcm = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2"
+base64 = "0.22"
+data-encoding = "2"
+rand = "0.8"
+rcgen = "0.13"
+zeroize = { version = "1", features = ["derive"] }
+
+dashmap = "6"
+sysinfo = "0.33"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+doc_markdown = "allow"
+struct_excessive_bools = "allow"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
