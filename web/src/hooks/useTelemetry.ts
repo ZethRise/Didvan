@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import type {
-  HostMetricsSnapshot,
-  StreamLogEntry,
-  WsServerEvent,
-  ZurvanMetricsSnapshot,
+import {
+  getBasePath,
+  type HostMetricsSnapshot,
+  type StreamLogEntry,
+  type WsServerEvent,
+  type ZurvanMetricsSnapshot,
 } from "@/lib/api";
 
 const MAX_HISTORY = 60;
@@ -30,7 +31,7 @@ export function useTelemetry(enabled: boolean) {
     const connect = () => {
       if (disposed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const url = `${proto}//${window.location.host}/api/v1/ws`;
+      const url = `${proto}//${window.location.host}${getBasePath()}/api/v1/ws`;
       ws = new WebSocket(url);
 
       ws.onopen = () => {

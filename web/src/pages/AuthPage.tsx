@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { PasswordStrengthInput } from "@/components/ui/origin-inputs";
 import { Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
-import { api, setCsrfToken, type AdminView } from "@/lib/api";
+import { api, getBasePath, setCsrfToken, type AdminView } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { EASE_OUT, SPRING_TACTILE, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 
@@ -268,7 +268,7 @@ export function AuthPage({
         className="fixed top-6 start-7 z-20 flex items-center gap-3 select-none"
       >
         <img
-          src="/logo.png"
+          src={`${getBasePath()}/logo.png`}
           alt="Didvan"
           className="h-9 w-9 object-contain"
         />

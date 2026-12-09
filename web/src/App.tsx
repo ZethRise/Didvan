@@ -13,7 +13,7 @@ import { Toaster, toast } from "sonner";
 import { AppShell } from "@/components/app-shell";
 import { CommandPalette } from "@/components/command-palette";
 import { useTelemetry } from "@/hooks/useTelemetry";
-import { api, setCsrfToken } from "@/lib/api";
+import { api, getBasePath, setCsrfToken, stripBasePath } from "@/lib/api";
 import { I18nProvider } from "@/lib/i18n";
 import { PAGE_VARIANTS } from "@/lib/motion";
 import { AuthPage } from "@/pages/AuthPage";
@@ -129,7 +129,8 @@ function PageSkeleton() {
 
 function RootLayout() {
   const [cmdOpen, setCmdOpen] = useState(false);
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const rawPathname = useRouterState({ select: (s) => s.location.pathname });
+  const pathname = stripBasePath(rawPathname);
 
   if (pathname.startsWith("/portal/")) {
     const token = pathname.slice("/portal/".length).split("/")[0] ?? "";
@@ -327,6 +328,7 @@ function RouterErrorFallback({ error }: { error: unknown }) {
 
 const router = createRouter({
   routeTree,
+  basepath: getBasePath() || "/",
   defaultErrorComponent: RouterErrorFallback,
 });
 

@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { systemApi } from "@/lib/api";
+import { getBasePath, systemApi } from "@/lib/api";
 import { EASE_OUT, SPRING_RAIL, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 import { formatBytes, formatLabel } from "@/lib/utils";
 
@@ -156,7 +156,7 @@ export function SystemPage() {
           </p>
         </div>
         <a
-          href="/api/v1/openapi.json"
+          href={`${getBasePath()}/api/v1/openapi.json`}
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex items-center gap-1.5 rounded-lg border border-[#6E6E6E]/40 bg-[#242424] px-3 py-1.5 text-xs font-mono text-[#FDFDFD] hover:border-[#007BB5]"

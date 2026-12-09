@@ -135,6 +135,28 @@ export function getCsrfToken(): string {
   return csrfTokenCache;
 }
 
+export function getBasePath(): string {
+  const raw = (window as Window & { __DIDVAN_BASE_PATH__?: string }).__DIDVAN_BASE_PATH__;
+  if (!raw || raw === "/") {
+    return "";
+  }
+  return raw.endsWith("/") ? raw.slice(0, -1) : raw;
+}
+
+export function stripBasePath(pathname: string): string {
+  const base = getBasePath();
+  if (!base) {
+    return pathname || "/";
+  }
+  if (pathname === base) {
+    return "/";
+  }
+  if (pathname.startsWith(`${base}/`)) {
+    return pathname.slice(base.length) || "/";
+  }
+  return pathname || "/";
+}
+
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (!headers.has("content-type") && init.body) {
@@ -144,7 +166,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     headers.set("x-csrf-token", csrfTokenCache);
   }
 
-  const resp = await fetch(`/api/v1${path}`, {
+  const resp = await fetch(`${getBasePath()}/api/v1${path}`, {
     ...init,
     credentials: "include",
     headers,

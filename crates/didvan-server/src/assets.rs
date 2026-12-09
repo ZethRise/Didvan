@@ -38,6 +38,9 @@ pub async fn serve_spa(State(state): State<AppState>, uri: Uri) -> impl IntoResp
     };
 
     if let Some(file) = FrontendAssets::get(candidate) {
+        if candidate == "index.html" {
+            return asset_response("index.html", render_index_html(prefix, file.data.as_ref()));
+        }
         return asset_response(candidate, file.data.into_owned());
     }
 
@@ -46,7 +49,7 @@ pub async fn serve_spa(State(state): State<AppState>, uri: Uri) -> impl IntoResp
     }
 
     if let Some(index) = FrontendAssets::get("index.html") {
-        return asset_response("index.html", index.data.into_owned());
+        return asset_response("index.html", render_index_html(prefix, index.data.as_ref()));
     }
 
     (
@@ -54,6 +57,38 @@ pub async fn serve_spa(State(state): State<AppState>, uri: Uri) -> impl IntoResp
         "Didvan frontend bundle not built; run `pnpm --dir web build`",
     )
         .into_response()
+}
+
+fn render_index_html(prefix: &str, raw: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() || prefix == "/" {
+        return raw.to_vec();
+    }
+
+    let Ok(html) = std::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+
+    let prefix_json = serde_json::to_string(prefix).unwrap_or_else(|_| "\"\"".to_owned());
+    let head_injection = format!(
+        "<head>\n    <base href=\"{prefix}/\" />\n    <script>window.__DIDVAN_BASE_PATH__={prefix_json};</script>"
+    );
+
+    html.replacen("<head>", &head_injection, 1)
+        .replace("src=\"./assets/", &format!("src=\"{prefix}/assets/"))
+        .replace("href=\"./assets/", &format!("href=\"{prefix}/assets/"))
+        .replace("src=\"/assets/", &format!("src=\"{prefix}/assets/"))
+        .replace("href=\"/assets/", &format!("href=\"{prefix}/assets/"))
+        .replace("href=\"./logo.png\"", &format!("href=\"{prefix}/logo.png\""))
+        .replace("href=\"/logo.png\"", &format!("href=\"{prefix}/logo.png\""))
+        .replace(
+            "href=\"./manifest.webmanifest\"",
+            &format!("href=\"{prefix}/manifest.webmanifest\""),
+        )
+        .replace(
+            "href=\"/manifest.webmanifest\"",
+            &format!("href=\"{prefix}/manifest.webmanifest\""),
+        )
+        .into_bytes()
 }
 
 fn asset_response(path: &str, bytes: Vec<u8>) -> Response {

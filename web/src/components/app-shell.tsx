@@ -27,7 +27,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState, type ReactNode } from "react";
 import { Badge, Button } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import type { AdminView } from "@/lib/api";
+import { getBasePath, type AdminView } from "@/lib/api";
 import { useI18n, type Locale } from "@/lib/i18n";
 import { EASE_OUT, SPRING_RAIL, SPRING_TACTILE } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -307,7 +307,7 @@ export function AppShell({
           {!collapsed && (
             <div className="flex items-center gap-2.5 min-w-0">
               <img
-                src="/logo.png"
+                src={`${getBasePath()}/logo.png`}
                 alt="Didvan"
                 className="h-8 w-8 shrink-0 rounded-lg object-cover"
               />
