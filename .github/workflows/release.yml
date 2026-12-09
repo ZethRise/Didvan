@@ -24,13 +24,20 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
           - arch: arm64
+            target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -51,21 +58,25 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries
+      - name: Build static musl release binaries
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: cargo build --release -p didvan-server -p didvan-agent
+          CC: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --target ${{ matrix.target }} -p didvan-server -p didvan-agent
 
       - name: Package release archive
         run: |
           STAGE="didvan-linux-${{ matrix.arch }}"
           mkdir -p "$STAGE"
-          cp target/release/didvan-server "$STAGE/didvan-server"
-          cp target/release/didvan-agent "$STAGE/didvan-agent"
+          cp "target/${{ matrix.target }}/release/didvan-server" "$STAGE/didvan-server"
+          cp "target/${{ matrix.target }}/release/didvan-agent" "$STAGE/didvan-agent"
           cp packaging/didvan "$STAGE/didvan"
           cp packaging/didvan.service "$STAGE/didvan.service"
           chmod +x "$STAGE/didvan-server" "$STAGE/didvan-agent" "$STAGE/didvan"
