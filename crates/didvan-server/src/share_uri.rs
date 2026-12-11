@@ -454,18 +454,22 @@ fn build_shadowsocks_uri(
 ) -> String {
     let method = json_str(settings, "method").unwrap_or("2022-blake3-aes-128-gcm");
     let server_pw = json_str(settings, "password").unwrap_or("");
-    let user_info = if method.starts_with("2022-") {
+    if method.starts_with("2022-") {
         let upsk = derive_ss2022_user_psk(method, &sub.sub_token, &ib.tag);
-        if server_pw.is_empty() {
-            format!("{method}:{upsk}")
+        let combined_pw = if server_pw.is_empty() {
+            upsk
         } else {
-            format!("{method}:{server_pw}:{upsk}")
-        }
+            format!("{server_pw}:{upsk}")
+        };
+        format!(
+            "ss://{method}:{}@{host}:{}#{encoded_label}",
+            url_encode(&combined_pw),
+            ib.port
+        )
     } else {
-        format!("{method}:{}", sub.sub_token)
-    };
-    let encoded = STANDARD.encode(user_info);
-    format!("ss://{encoded}@{host}:{}#{encoded_label}", ib.port)
+        let encoded = STANDARD.encode(format!("{method}:{}", sub.sub_token));
+        format!("ss://{encoded}@{host}:{}#{encoded_label}", ib.port)
+    }
 }
 
 fn build_hysteria2_uri(
@@ -1279,19 +1283,11 @@ mod tests {
             assert!(text.contains("c1da6d73-a86a-45a7-88e3-fda74157e50e"));
         }
 
-        assert!(uris[2].uri.starts_with("ss://"));
-        let ss_b64 = uris[2]
-            .uri
-            .trim_start_matches("ss://")
-            .split('@')
-            .next()
-            .unwrap_or("");
-        let decoded_ss = STANDARD.decode(ss_b64);
-        assert!(decoded_ss.is_ok());
-        if let Ok(bytes) = decoded_ss {
-            let text = String::from_utf8_lossy(&bytes);
-            assert!(text.starts_with("2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==:"));
-        }
+        assert!(
+            uris[2]
+                .uri
+                .starts_with("ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D%3A")
+        );
 
         let toml = synthesize_zurvan_toml(
             &[vless_r, ss],
