@@ -203,6 +203,7 @@ export function UsersPage() {
       });
       setUsername("");
       setEmail("");
+      setChosenInbounds(new Set());
       setCreateOpen(false);
       toast.success(`Client '${created.username}' created`);
       void refetch();

@@ -162,10 +162,7 @@ pub async fn sync_user_live_add(state: &AppState, user_id: Uuid) {
         .unwrap_or_default();
 
     for ib in inbounds.iter().filter(|i| i.is_enabled) {
-        let allowed = ib.allow_all_users
-            || bindings
-                .iter()
-                .any(|b| b.enabled && b.user_id == user.id && b.inbound_id == ib.id);
+        let allowed = crate::config_gen::is_user_allowed_on_inbound(ib, user.id, &bindings);
         if !allowed {
             continue;
         }

@@ -108,12 +108,10 @@ pub async fn create_user(
             Some(auth.admin.id),
         )
         .await?;
-    if !req.inbound_ids.is_empty()
-        && let Ok(cred_enc) = state.vault.encrypt(&created.id.to_string())
-    {
+    if let Ok(cred_enc) = state.vault.encrypt(&created.id.to_string()) {
         let _ = state
             .db
-            .bind_user_inbounds(created.id, &req.inbound_ids, &cred_enc)
+            .replace_user_inbounds(created.id, &req.inbound_ids, &cred_enc)
             .await;
     }
     sync_user_live_add(&state, created.id).await;

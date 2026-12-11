@@ -231,24 +231,31 @@ fn write_dns_section(out: &mut String, dns: &SplitDnsConfig) {
     }
 }
 
+pub fn is_user_allowed_on_inbound(
+    ib: &InboundRecord,
+    user_id: Uuid,
+    bindings: &[UserInboundBinding],
+) -> bool {
+    if let Some(b) = bindings
+        .iter()
+        .find(|b| b.user_id == user_id && b.inbound_id == ib.id)
+    {
+        b.enabled
+    } else {
+        ib.allow_all_users
+    }
+}
+
 pub fn matching_users<'a>(
     ib: &InboundRecord,
     users: &'a [UserRecord],
     bindings: &[UserInboundBinding],
 ) -> Vec<&'a UserRecord> {
-    if ib.allow_all_users {
-        return users
-            .iter()
-            .filter(|u| matches!(u.status.as_str(), "active" | "on_hold"))
-            .collect();
-    }
     users
         .iter()
         .filter(|u| {
             matches!(u.status.as_str(), "active" | "on_hold")
-                && bindings
-                    .iter()
-                    .any(|b| b.enabled && b.user_id == u.id && b.inbound_id == ib.id)
+                && is_user_allowed_on_inbound(ib, u.id, bindings)
         })
         .collect()
 }

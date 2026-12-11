@@ -137,11 +137,7 @@ pub fn build_share_uris(
     let mut sorted: Vec<&InboundRecord> = inbounds
         .iter()
         .filter(|ib| {
-            ib.is_enabled
-                && (ib.allow_all_users
-                    || bindings
-                        .iter()
-                        .any(|b| b.enabled && b.user_id == sub.id && b.inbound_id == ib.id))
+            ib.is_enabled && crate::config_gen::is_user_allowed_on_inbound(ib, sub.id, bindings)
         })
         .collect();
     sorted.sort_by(|a, b| {
@@ -688,11 +684,7 @@ pub fn render_subscription(
     let mut active_inbounds: Vec<&InboundRecord> = inbounds
         .iter()
         .filter(|ib| {
-            ib.is_enabled
-                && (ib.allow_all_users
-                    || bindings
-                        .iter()
-                        .any(|b| b.enabled && b.user_id == sub.id && b.inbound_id == ib.id))
+            ib.is_enabled && crate::config_gen::is_user_allowed_on_inbound(ib, sub.id, bindings)
         })
         .collect();
     active_inbounds.sort_by(|a, b| {

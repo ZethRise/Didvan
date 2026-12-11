@@ -142,7 +142,7 @@ impl Database {
     ) -> Result<Vec<didvan_shared::UserInboundBinding>, DbError> {
         let rows = sqlx::query(
             "SELECT user_id, inbound_id, credential_kind, credential_enc, extra_json, enabled \
-             FROM user_inbounds WHERE enabled = 1",
+             FROM user_inbounds",
         )
         .fetch_all(self.pool())
         .await?;
@@ -200,8 +200,27 @@ impl Database {
             .bind(user_id.to_string())
             .execute(self.pool())
             .await?;
-        self.bind_user_inbounds(user_id, inbound_ids, credential_enc)
-            .await
+        let now = Utc::now().to_rfc3339();
+        let all_rows = sqlx::query("SELECT id FROM inbounds")
+            .fetch_all(self.pool())
+            .await?;
+        for row in all_rows {
+            let ib_str: String = row.try_get("id")?;
+            let ib_id = parse_uuid(&ib_str)?;
+            let enabled = i64::from(inbound_ids.contains(&ib_id));
+            let _ = sqlx::query(
+                "INSERT OR REPLACE INTO user_inbounds (user_id, inbound_id, credential_enc, credential_kind, extra_json, enabled, created_at) \
+                 VALUES (?1, ?2, ?3, 'uuid', '{}', ?4, ?5)",
+            )
+            .bind(user_id.to_string())
+            .bind(ib_id.to_string())
+            .bind(credential_enc)
+            .bind(enabled)
+            .bind(&now)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
