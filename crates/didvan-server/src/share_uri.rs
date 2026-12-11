@@ -919,8 +919,17 @@ pub fn render_subscription(
                     "vmess" => {
                         let _ = writeln!(toml, "uuid = \"{}\"", sub.id);
                     }
-                    "trojan" | "hysteria2" | "any-tls" => {
+                    "trojan" | "any-tls" => {
                         let _ = writeln!(toml, "password = \"{}\"", escape_toml(&sub.sub_token));
+                    }
+                    "hysteria2" => {
+                        let _ = writeln!(toml, "password = \"{}\"", escape_toml(&sub.sub_token));
+                        if let Some(obfs_pw) = json_str(&settings, "obfs_password") {
+                            let obfs_type = json_str(&settings, "obfs_type").unwrap_or("salamander");
+                            let _ = writeln!(toml, "[outbounds.obfs]");
+                            let _ = writeln!(toml, "type = \"{}\"", escape_toml(obfs_type));
+                            let _ = writeln!(toml, "password = \"{}\"", escape_toml(obfs_pw));
+                        }
                     }
                     "tuic" => {
                         let _ = writeln!(toml, "uuid = \"{}\"", sub.id);
@@ -945,6 +954,17 @@ pub fn render_subscription(
                     let _ = writeln!(toml, "enabled = true");
                     let _ = writeln!(toml, "server_name = \"{}\"", escape_toml(&sni));
                     let _ = writeln!(toml, "fingerprint = \"{}\"", escape_toml(fp));
+                    if tls.get("allow_insecure").and_then(Value::as_bool).unwrap_or(false) {
+                        let _ = writeln!(toml, "insecure = true");
+                    }
+                    let alpn = parse_csv_or_array(&tls, "alpn", "alpn");
+                    if !alpn.is_empty() {
+                        let quoted: Vec<String> = alpn
+                            .iter()
+                            .map(|a| format!("\"{}\"", escape_toml(a)))
+                            .collect();
+                        let _ = writeln!(toml, "alpn = [{}]", quoted.join(", "));
+                    }
                     if security == "reality" {
                         let _ = writeln!(toml, "[outbounds.tls.reality]");
                         let _ = writeln!(toml, "enabled = true");
