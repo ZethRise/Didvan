@@ -229,6 +229,26 @@ async fn ensure_inbound_tls_files(req: &mut UpsertInboundRequest) -> Result<(), 
         return Ok(());
     }
 
+    let env_cert = std::env::var("DIDVAN_TLS_CERT").ok().filter(|s| !s.trim().is_empty());
+    let env_key = std::env::var("DIDVAN_TLS_KEY").ok().filter(|s| !s.trim().is_empty());
+    let panel_cert = env_cert.unwrap_or_else(|| "/etc/didvan/certs/panel.crt".to_owned());
+    let panel_key = env_key.unwrap_or_else(|| "/etc/didvan/certs/panel.key".to_owned());
+    if tokio::fs::try_exists(&panel_cert).await.unwrap_or(false)
+        && tokio::fs::try_exists(&panel_key).await.unwrap_or(false)
+    {
+        obj.insert(
+            "certificate_path".to_owned(),
+            serde_json::Value::String(panel_cert),
+        );
+        obj.insert(
+            "key_path".to_owned(),
+            serde_json::Value::String(panel_key),
+        );
+        obj.insert("allow_insecure".to_owned(), serde_json::Value::Bool(false));
+        req.tls_json = serde_json::to_string(&tls).unwrap_or_else(|_| req.tls_json.clone());
+        return Ok(());
+    }
+
     let sni = obj
         .get("server_name")
         .and_then(serde_json::Value::as_str)

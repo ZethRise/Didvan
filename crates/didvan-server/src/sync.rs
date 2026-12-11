@@ -67,12 +67,18 @@ pub async fn auto_sync_zurvan(
         let _ = tokio::fs::rename(&tmp_persist, config_path).await;
     }
 
-    let generation = if let Ok(generation) = state.zurvan.api.trigger_reload(&config_toml).await {
+    let generation = if state.zurvan.cli.is_available() {
+        let _ = state.zurvan.supervisor.restart().await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        state
+            .zurvan
+            .api
+            .health()
+            .await
+            .map_or(1_i64, |h| i64::try_from(h.generation).unwrap_or(1))
+    } else if let Ok(generation) = state.zurvan.api.trigger_reload(&config_toml).await {
         i64::try_from(generation).unwrap_or(1)
     } else {
-        if state.zurvan.cli.is_available() {
-            let _ = state.zurvan.supervisor.restart().await;
-        }
         1
     };
 

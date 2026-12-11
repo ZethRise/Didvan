@@ -157,17 +157,19 @@ pub async fn hot_reload(
         .await
         .map_err(|e| ApiError::Internal(format!("failed to persist config: {e}")))?;
 
-    let generation = if let Ok(generation) = state.zurvan.api.trigger_reload(&req.config_toml).await {
-        i64::try_from(generation).unwrap_or(1)
-    } else {
+    let generation = if state.zurvan.cli.is_available() {
         let _ = state.zurvan.supervisor.restart().await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         state
             .zurvan
             .api
             .health()
             .await
             .map_or(1_i64, |h| i64::try_from(h.generation).unwrap_or(1))
+    } else if let Ok(generation) = state.zurvan.api.trigger_reload(&req.config_toml).await {
+        i64::try_from(generation).unwrap_or(1)
+    } else {
+        1
     };
     let summary = req
         .summary
