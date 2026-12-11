@@ -5,6 +5,7 @@ import { motion } from "motion/react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Sparkline } from "@/components/sparkline";
+import { TrafficRollupChart } from "@/components/traffic-rollup-chart";
 import { Badge, Button, Card, InlineAlert } from "@/components/ui/primitives";
 import { api, opsApi, type HostMetricsSnapshot, type ZurvanMetricsSnapshot } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
@@ -32,11 +33,10 @@ export function OverviewPage({
     refetchInterval: 30000,
   });
 
-  const rollupMax = Math.max(
-    1,
-    ...(rollups ?? []).map((p) => p.bytes_up + p.bytes_down),
-  );
-  const rollupTotal = (rollups ?? []).reduce((acc, p) => acc + p.bytes_up + p.bytes_down, 0);
+  const rollupPoints = rollups ?? [];
+  const rollupDownTotal = rollupPoints.reduce((acc, p) => acc + p.bytes_down, 0);
+  const rollupUpTotal = rollupPoints.reduce((acc, p) => acc + p.bytes_up, 0);
+  const rollupTotal = rollupDownTotal + rollupUpTotal;
 
   const memPct =
     latestHost && latestHost.memory_total_bytes > 0
@@ -249,35 +249,34 @@ export function OverviewPage({
       </motion.div>
 
       <motion.div variants={STAGGER_ITEM}>
-        <Card className="p-5 space-y-3">
-          <div className="flex items-center justify-between">
+        <Card className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm font-medium">
               <ArrowDownUp className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
               24-Hour Historical Traffic Rollup
             </div>
-            <Badge tone="blue" className="font-mono">
-              {formatBytes(rollupTotal)}
-            </Badge>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-3 text-xs font-mono text-[#6E6E6E]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-xs bg-[#007BB5]" />
+                  Down {formatBytes(rollupDownTotal)}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-xs bg-[#6E6E6E]" />
+                  Up {formatBytes(rollupUpTotal)}
+                </span>
+              </div>
+              <Badge tone="blue" className="font-mono">
+                {formatBytes(rollupTotal)}
+              </Badge>
+            </div>
           </div>
-          {(rollups ?? []).length === 0 ? (
-            <div className="py-4 text-xs text-[#6E6E6E]">
+          {rollupPoints.length === 0 ? (
+            <div className="flex h-36 items-center justify-center rounded-lg bg-[#161616] border border-[#6E6E6E]/20 text-xs text-[#6E6E6E]">
               Hourly traffic buckets will appear here as users transfer data through Zurvan Core.
             </div>
           ) : (
-            <div className="flex h-20 items-end gap-1 pt-2">
-              {(rollups ?? []).map((pt) => {
-                const total = pt.bytes_up + pt.bytes_down;
-                const pct = Math.max(6, Math.round((total / rollupMax) * 100));
-                return (
-                  <div
-                    key={pt.bucket_ts}
-                    title={`${pt.bucket_ts}: ${formatBytes(total)}`}
-                    className="flex-1 rounded-t bg-[#007BB5] transition-opacity hover:opacity-80"
-                    style={{ height: `${pct}%` }}
-                  />
-                );
-              })}
-            </div>
+            <TrafficRollupChart points={rollupPoints} height={184} />
           )}
         </Card>
       </motion.div>

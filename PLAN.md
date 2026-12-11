@@ -1,197 +1,138 @@
-# Didvan — Final Completion & DNS Tunnel Expansion Plan
+# Didvan — Interactive `/sub/{token}` Browser Web Page Plan
 
-> **Scope:** Eliminate every remaining enforcement gap, unwired subsystem, multi-node agent limitation, protocol edge case, and UI polish gap across Didvan, and promote all six Zurvan Core multi-user **DNS Tunnel** protocols (`dnstt`, `vaydns`, `noizdns`, `slipstream`, `masterdns`, `iodine`) to first-class inbounds with user-configurable DNS resolvers and Zurvan-compatible `dnst://` client share URIs.
-
----
-
-## Phase 1: Enforcement, Accounting & Live Alert Dispatch (Backend)
-
-### 1.1 Concurrent IP Limit (`ip_limit`) Enforcement
-- **Files:** `crates/didvan-server/src/accounting.rs`, `crates/didvan-zurvan/src/api.rs`
-- **Work:**
-  - On each accounting tick, fetch active connections from Zurvan Core (`GET /api/v1/connections`).
-  - Group active connections by `user` (username) and count distinct normalized client source IPs (`source_ip`, stripping port).
-  - For any user with `ip_limit > 0` whose distinct active IP count exceeds `ip_limit`:
-    - Terminate excess sessions via `DELETE /api/v1/sessions/{id}` (newest or excess IPs first).
-    - Publish an `AlertSeverity::Warning` event (`IP Limit Exceeded`) with username, active IP count, and configured limit.
-
-### 1.2 Reseller Quota Enforcement & Tenant Scoping
-- **Files:** `crates/didvan-db/src/ops.rs`, `crates/didvan-server/src/routes/ops.rs`
-- **Work:**
-  - Add `Database::get_reseller_quota(admin_id)` and `Database::get_reseller_usage(admin_id)` (returns `(user_count, total_traffic_limit_gb)` owned by `admin_id`).
-  - In `list_users`: when `auth.admin.role == AdminRole::Reseller`, filter users strictly to `owner_admin_id == Some(auth.admin.id)`.
-  - In `create_user` and `update_user`: when caller is `AdminRole::Reseller`:
-    - Verify ownership (`user.owner_admin_id == Some(auth.admin.id)`) on update/bulk actions.
-    - Enforce `max_users` (reject with `403 Forbidden` if creating another user exceeds quota) and `max_traffic_gb` (reject if sum of allocated traffic limits exceeds `max_traffic_gb`).
-
-### 1.3 Automatic Notification Channel Dispatch & Full Channel Support
-- **Files:** `crates/didvan-server/src/accounting.rs`, `crates/didvan-server/src/routes/ops.rs`, `crates/didvan-server/src/main.rs`, `web/src/pages/OperationsPage.tsx`
-- **Work:**
-  - Spawn a background notification dispatcher subscribed to `EventBus` alerts (or invoked directly on alert publish) that loads enabled channels from `notification_channels`, decrypts `config_json` via `state.vault`, filters by `events_json` severity/topic, and calls `dispatch_notification()` asynchronously for:
-    - Quota exceeded, subscription expired, IP limit exceeded, inbound traffic cap/expiry, backup failure, and node offline/online transitions.
-  - Update `create_notification_channel()` in `routes/ops.rs` to accept all implemented channel types: `"discord" | "telegram" | "slack" | "smtp" | "email" | "webhook"` (removing the artificial `"discord" | "webhook"` restriction) and validate required config fields per type (`bot_token` + `chat_id` for Telegram, `webhook_url` for Discord/Slack, `relay_url` + `to` for SMTP/Email, `url` for Webhook).
-  - Update `OperationsPage.tsx` to expose all 5 channel types (`Discord Webhook`, `Telegram Bot`, `Slack Webhook`, `Email Relay`, `Generic Webhook`) with dynamic input fields per selected channel type.
+> **Goal:** Turn `GET /sub/{token}` into a dual-mode endpoint that continues serving raw subscription payloads (`base64`, `raw`, `clash`, `singbox`, `zurvan`) to every proxy client and CLI tool while rendering a full interactive subscription web page when opened in a browser — matching Didvan's exact 5-color industrial cockpit design (`DESIGN.md`), approved component sources (`AGENTS.md`), and Motion physics.
 
 ---
 
-## Phase 2: Auth, WebAuthn Passkeys & Firewall Expiry Automation
+## Phase 1: Backend Content Negotiation, Public Routing & Shared Types
 
-### 2.1 Real WebAuthn / Passkey Registration & Login Flow
-- **Files:** `crates/didvan-server/Cargo.toml`, `crates/didvan-server/src/routes/auth.rs`, `crates/didvan-server/src/routes/mod.rs`, `crates/didvan-server/src/state.rs`, `web/src/lib/api.ts`, `web/src/pages/SecurityPage.tsx`, `web/src/pages/AuthPage.tsx`
+### 1.1 Extend `PublicSubPortalData` in `didvan-shared`
+- **Files:** `crates/didvan-shared/src/lib.rs`, `crates/didvan-shared/bindings/PublicSubPortalData.ts`, `web/src/lib/api.ts`
 - **Work:**
-  - Add challenge store (`DashMap<String, PasskeyChallenge>` with 5-minute TTL) in `AppState`.
-  - Add real WebAuthn challenge endpoints:
-    - `POST /api/v1/auth/passkeys/register/start` & `POST /api/v1/auth/passkeys/register/finish` (verifies clientDataJSON challenge, origin, and attestation object; stores credential ID + COSE public key + sign count in `webauthn_credentials`).
-    - `POST /api/v1/auth/passkeys/login/start` & `POST /api/v1/auth/passkeys/login/finish` (verifies authenticator assertion signature and increments `sign_count`, issuing a normal authenticated session cookie + CSRF token).
-  - Add a **Passkeys** management card in `SecurityPage.tsx` (list registered passkeys, register new hardware/platform passkey via `navigator.credentials.create`, revoke passkeys).
-  - Add a **Sign In With Passkey** button on `AuthPage.tsx` using `navigator.credentials.get` when WebAuthn is available in the browser.
+  - Extend `PublicSubPortalData` with safe, non-sensitive end-user account metadata:
+    - `ip_limit: u32`
+    - `reset_strategy: String` (e.g. `"no_reset"`, `"day"`, `"week"`, `"month"`)
+    - `online_nodes: u32`
+  - Keep all admin/internal fields (UUIDs, owner admin, notes, email) excluded from the public response.
+  - Regenerate / update TypeScript bindings so `web/src/lib/api.ts` matches `didvan-shared` 1:1.
 
-### 2.2 Automatic Expired Firewall Ban Cleanup & Re-Apply
-- **Files:** `crates/didvan-db/src/ops.rs`, `crates/didvan-server/src/accounting.rs`, `crates/didvan-server/src/routes/ops.rs`
+### 1.2 Browser vs. Client Content Negotiation on `GET /sub/{token}`
+- **Files:** `crates/didvan-server/src/routes/subscriptions.rs`, `crates/didvan-server/src/assets.rs`
 - **Work:**
-  - Add `Database::purge_expired_firewall_bans() -> Result<u64, DbError>` deleting rows where `expires_at IS NOT NULL AND expires_at <= now`.
-  - Call `purge_expired_firewall_bans()` in the accounting loop; when `purged > 0`, automatically re-generate and apply the `nftables` ruleset (if `nft` is present on host) and emit an informational event.
+  - Add a deterministic helper `is_browser_request(headers: &HeaderMap, query: &SubFormatQuery) -> bool`:
+    - Return `false` immediately if `query.format.is_some()` (explicit `?format=base64|raw|clash|singbox|zurvan` always returns the subscription payload, even from a browser tab or download button).
+    - Inspect `Accept` header (must contain `text/html`) and `User-Agent` (must NOT match proxy clients or CLI tools: `v2ray`, `clash`, `mihomo`, `sing-box`, `sfa`, `sfi`, `sft`, `hiddify`, `nekobox`, `nekoray`, `shadowrocket`, `quantumult`, `stash`, `loon`, `surge`, `karing`, `streisand`, `v2box`, `foxray`, `happ`, `zurvan`, `curl`, `wget`, `httpie`, `go-http-client`, `python-requests`, `okhttp`).
+    - Return `true` only when `Accept` requests `text/html` and `User-Agent` is a browser (`mozilla/`, `safari/`, `chrome/`, `firefox/`, `edg/`, `opr/`).
+  - In `public_sub_endpoint`:
+    - When `is_browser_request(&headers, &query)` is `true`, serve the embedded SPA `index.html` via a new helper `assets::serve_public_sub_html(&state.panel_path)` so the browser loads the Didvan frontend directly at `/sub/{token}` (even if the token is invalid or revoked, the SPA renders Didvan's styled `#F08700` error state instead of raw JSON).
+    - When `is_browser_request` is `false`, keep the exact existing subscription rendering behavior (`subscription-userinfo`, `profile-update-interval`, auto-format detection).
+  - Ensure `public_portal_data` populates `ip_limit`, `reset_strategy`, `online_nodes`, and `sub_url` accurately using `panel_scheme` + `resolve_panel_host`.
+
+### 1.3 Public Route & Asset Access Independent of `panel_path` and `ip_allowlist`
+- **Files:** `crates/didvan-server/src/lib.rs`, `crates/didvan-server/src/assets.rs`
+- **Work:**
+  - Right now `/api/v1/public/sub/{token}` and static assets (`assets/*`, `logo.png`, `manifest.webmanifest`) live inside `panel_router`, which is gated by `ip_allowlist_middleware` and `state.panel_path`.
+  - Mount these public routes on the root router alongside `/sub/{token}` (outside `ip_allowlist_middleware`):
+    - `GET /api/v1/public/sub/{token}` → `routes::subscriptions::public_portal_data`
+    - `GET /sub/{token}` → `routes::subscriptions::public_sub_endpoint`
+    - Public static asset handler for `/assets/{*path}` and `/logo.png` when `panel_path` is customized, so `/sub/{token}` always loads its JS/CSS/flags cleanly without exposing the admin panel path or bypassing admin IP allowlisting.
+  - Inject `window.__DIDVAN_PUBLIC_SUB__ = true;` (or leave `base href="/"` on `/sub/{token}` responses) in `assets::serve_public_sub_html` so frontend asset URLs and `/api/v1/public/sub/{token}` calls resolve from root regardless of `DIDVAN_PANEL_PATH`.
 
 ---
 
-## Phase 3: Multi-Node Fleet (`didvan-agent`) Full Telemetry, Traffic & Subscription Integration
+## Phase 2: Frontend Routing & Unauthenticated Entry
 
-### 3.1 Persist & Display Remote Node Telemetry + Offline Watchdog
-- **Files:** `crates/didvan-db/migrations/0006_node_telemetry.sql`, `crates/didvan-shared/src/lib.rs`, `crates/didvan-db/src/ops.rs`, `crates/didvan-server/src/routes/ops.rs`, `crates/didvan-server/src/accounting.rs`, `web/src/pages/NodesPage.tsx`
+### 2.1 First-Class `/sub/$token` Route in `App.tsx`
+- **Files:** `web/src/App.tsx`, `web/src/lib/api.ts`
 - **Work:**
-  - Add `active_connections INTEGER NOT NULL DEFAULT 0`, `cpu_percent REAL NOT NULL DEFAULT 0`, `memory_used_bytes INTEGER NOT NULL DEFAULT 0` columns to `nodes` table and `NodeRecord`.
-  - Persist heartbeat telemetry (`active_connections`, `cpu_percent`, `memory_used_bytes`) in `touch_node_heartbeat`.
-  - Add `Database::mark_stale_nodes_offline(threshold_secs: i64) -> Result<Vec<String>, DbError>` called from `accounting.rs`: any non-local node with `status = 'online'` and `last_seen_at` older than 60s transitions to `'offline'` and publishes a warning alert.
-  - Display live CPU %, RAM usage, and active connection count on each node card in `NodesPage.tsx` (alongside the SVG country flag, public IP, and location).
-
-### 3.2 Remote Agent Traffic Delta Reporting
-- **Files:** `crates/didvan-shared/src/lib.rs`, `crates/didvan-server/src/routes/ops.rs`, `crates/didvan-server/src/routes/mod.rs`, `crates/didvan-agent/src/main.rs`
-- **Work:**
-  - Add `POST /api/v1/agent/traffic` accepting `AgentTrafficReportRequest { node_name, users: Vec<TrafficDelta>, inbounds: Vec<TrafficDelta> }`.
-  - Update `didvan-agent` to poll its local Zurvan Core `GET /api/v1/stats?reset=true` on each interval and push non-zero user/inbound traffic deltas to the controller.
-  - Controller applies deltas via `record_user_traffic_delta` / `record_inbound_traffic_delta` and enforces user/inbound quotas identically to local traffic.
-
-### 3.3 Multi-Node Subscription Share URIs
-- **Files:** `crates/didvan-server/src/share_uri.rs`, `crates/didvan-server/src/routes/subscriptions.rs`, `crates/didvan-server/src/routes/proxy.rs`
-- **Work:**
-  - When rendering client subscriptions (`GET /sub/{token}` and `GET /api/v1/subscriptions/{token}/uris`), include all `online` fleet nodes (or the inbound's bound `node_id` if scoped to a specific node, and all online nodes when unbound/global) so clients receive working endpoints for every active edge server, labeled with node name + country code (e.g., `🇫🇮 FI · vless-ws-tls`).
+  - Add `subRoute` (`path: "/sub/$token"`) alongside `portalRoute` (`path: "/portal/$token"`) in `routeTree`.
+  - In `RootLayout`:
+    - Check both `pathname.startsWith("/sub/")` and `pathname.startsWith("/portal/")` BEFORE mounting any admin queries (`auth-status`, `useTelemetry`).
+    - Extract the token cleanly and render `<PublicPortalPage token={token} />` inside `<Suspense fallback={<SubPageSkeleton />}>`.
+    - Move the authenticated `useQuery(["auth-status"])` and `useTelemetry` into an `AuthenticatedApp` child component so React hook ordering rules are never violated and zero `/api/v1/auth/status` or WebSocket requests fire on `/sub/{token}`.
+  - Update `proxyApi.publicPortal(token)` to fetch `/api/v1/public/sub/${encodeURIComponent(token)}` from root when running on `/sub/*` so custom `panel_path` never breaks public portal fetches.
 
 ---
 
-## Phase 4: Protocol & Core Edge Cases (gRPC & REALITY Reliability)
+## Phase 3: Panel-Matched `/sub/{token}` UI/UX & Motion Implementation
 
-### 4.1 Diagnose & Fix VLESS + gRPC + TLS Framing
-- **Files:** `crates/didvan-server/src/config_gen.rs`, `crates/didvan-server/src/share_uri.rs`, `/home/zeth/Projects/Zurvan` (if core framing issue)
-- **Work:**
-  - Inspect generated `zurvan.toml` for `vless + grpc + tls` (`service_name`, `alpn = ["h2"]`, TLS cert/SNI) and reproduce the `stream error received: stream no longer needed` error locally with `zurvan ping --mode real`.
-  - Fix config synthesis / URI generation (and Zurvan Core gRPC server handler if needed) so `vless-grpc-tls` passes live real-delay HTTP 204 ping reliably.
+> **Design Constraints (`DESIGN.md` & `AGENTS.md`):**
+> - Exact 5-color palette only: `#1D1D1D` canvas, `#242424` cards, `#161616` recessed wells/inputs, `#007BB5` Zurvan Blue, `#6E6E6E` Industrial Grey, `#F08700` Signal Orange, `#FDFDFD` off-white.
+> - `Geist` UI + `Geist Mono` (`tabular-nums`) for all numbers, bytes, URLs, and dates.
+> - Title Case labels, zero raw underscores, zero translucent badges, zero left accent bars, zero code comments.
+> - Motion: `STAGGER_CONTAINER`, `STAGGER_ITEM`, `EASE_OUT`, `SPRING_RAIL`, `SPRING_TACTILE`, `AnimatePresence`, `layoutId` active rail, `NumberFlow`, `whileTap={{ scale: 0.97 }}`.
 
-### 4.2 Diagnose & Fix VLESS + REALITY + Vision Reload Stability
-- **Files:** `crates/didvan-server/src/config_gen.rs`, `crates/didvan-server/src/share_uri.rs`, `crates/didvan-server/src/sync.rs`, `/home/zeth/Projects/Zurvan` (if core reload issue)
+### 3.1 Top Cockpit Header & Status Banner
+- **Files:** `web/src/pages/PublicPortalPage.tsx`
 - **Work:**
-  - Reproduce the `REALITY server certificate HMAC verification failed` failure after hot-reload.
-  - Verify `private_key` / `public_key` derivation, `short_ids` hex normalization, `dest` / `server_names` emission, and Zurvan Core hot-reload listener rebind behavior.
-  - Ensure `vless-reality-vision` passes live real-delay HTTP 204 ping both on fresh start and after hot-reloads.
+  - Asymmetric top bar inside a `max-w-5xl` centered shell on `min-h-[100dvh] bg-[#1D1D1D] didvan-grid-bg`:
+    - Left: Didvan `/logo.png` emblem in a `#242424` borderless/hairline frame, username in crisp `#FDFDFD`, subtitle `Zurvan Subscription Cockpit`.
+    - Right: Solid status `<Badge>` (`Active` in `#007BB5`, `Expired` / `Limited` / `Disabled` / `On Hold` in `#F08700`, formatted via `formatLabel`), plus a tactile `<Button variant="primary" size="sm">` to copy the subscription URL in one click (with Sonner toast confirmation).
+  - Conditional `<InlineAlert>` banner in `#F08700` whenever `status !== "active"` explaining clearly whether the subscription is expired, out of traffic, disabled, or on hold.
+
+### 3.2 Asymmetric 12-Column Overview Bento (Quota + Live QR & Format Switcher)
+- **Files:** `web/src/pages/PublicPortalPage.tsx`
+- **Work:**
+  - **Left 7 Columns — Account & Quota Telemetry Card (`Card`):**
+    - Animated `<NumberFlow>` metrics for **Used Traffic**, **Remaining Traffic** (or `Unlimited`), and **Time Remaining** (days/hours until `expire_at`, or `Never Expires`).
+    - Smooth `scaleX` progress bar (`#007BB5`, switching to `#F08700` at >85% usage or non-active status) inside a recessed `#161616` track.
+    - Compact 3-cell metadata strip in `#161616` (`Geist Mono`): **IP Limit** (`Unlimited` or `N Devices`), **Reset Cycle** (`formatLabel(reset_strategy)`), and **Available Endpoints** (`uris.length`).
+  - **Right 5 Columns — Subscription QR & Format Selector Card (`Card`):**
+    - Spring-driven `layoutId="sub-format-rail"` tab strip for subscription formats:
+      - `Auto` (`/sub/{token}`)
+      - `Base64` (`?format=base64`)
+      - `Clash` (`?format=clash`)
+      - `Sing-Box` (`?format=singbox`)
+      - `Zurvan` (`?format=zurvan`)
+    - High-contrast scannable `<QRCodeSVG>` (`#FDFDFD` quiet zone, `#1D1D1D` modules) wrapped in `AnimatePresence` crossfade when switching format.
+    - Origin UI `<CopyableField>` displaying the active format URL + a `<Button variant="secondary" size="sm">` **Download Profile** button that triggers a direct download of the selected format (`?format=...`).
+
+### 3.3 One-Click Client App Import Strip
+- **Files:** `web/src/pages/PublicPortalPage.tsx`
+- **Work:**
+  - Platform filter tabs (`All`, `iOS`, `Android`, `Windows`, `macOS`, `Linux`) with spring `layoutId="sub-platform-rail"`.
+  - Curated one-click deep-link buttons using `motion.a` (`whileTap={{ scale: 0.97 }}`) for major compatible clients:
+    - **Zurvan** (`zurvan://import?url=...`)
+    - **Hiddify** (`hiddify://import/{sub_url}#{username}`)
+    - **Sing-Box** (`sing-box://import-remote-profile?url=...`)
+    - **Clash Verge / Mihomo** (`clash://install-config?url=...`)
+    - **v2rayNG** (`v2rayng://install-config?url=...`)
+    - **Streisand** (`streisand://import/{sub_url}`)
+    - **Shadowrocket** (`shadowrocket://add/sub://{base64_sub_url}`)
+    - **Happ** (`happ://add/{sub_url}`)
+  - Each card shows client name, supported platforms badge, and one-click **Import** action.
+
+### 3.4 Individual Endpoints List, DNS Resolver Override & Vaul QR Drawer
+- **Files:** `web/src/pages/PublicPortalPage.tsx`
+- **Work:**
+  - Search input (`Input`) + protocol filter pills (`All`, `VLESS`, `VMess`, `Trojan`, `Hysteria2`, `TUIC`, `WireGuard`, `DNS Tunnel`, etc.) to filter multi-node endpoints quickly.
+  - Auto-revealed **Custom DNS Resolver Override** input whenever any `dnst://` endpoint is present, live-updating both copied URIs and per-node QR codes.
+  - Each endpoint row displays:
+    - `<CountryFlag>` parsed from fleet node prefixes (`FI · ...`) when present.
+    - Endpoint tag and solid `<Badge tone="grey">` protocol badge (`formatLabel(item.protocol)`).
+    - Borderless icon buttons for **Copy URI** (with checkmark feedback + Sonner toast) and **Show QR** (opens a **Vaul** slide-up/side drawer with a large scannable `<QRCodeSVG>` and `<CopyableField>` for that individual node).
+  - Smooth list filtering via `@formkit/auto-animate` or `AnimatePresence`.
+
+### 3.5 Loading, Empty & Error States
+- **Files:** `web/src/pages/PublicPortalPage.tsx`
+- **Work:**
+  - Layout-matched `#242424` pulsing skeletons mirroring the 7/5 bento grid (zero spinners).
+  - Clean 404 / revoked token screen with Didvan branding, `#F08700` `<InlineAlert>`, and a **Retry** button.
+  - Clean empty-endpoints state when an account has no bound inbounds yet.
 
 ---
 
-## Phase 5: Frontend Polish, Reseller UI & In-Panel TLS Auto-Renewal
+## Phase 4: Verification & Quality Gates
 
-### 5.1 Reseller Quotas Management UI
-- **Files:** `web/src/pages/OperationsPage.tsx`, `web/src/pages/SecurityPage.tsx`, `web/src/lib/api.ts`
-- **Work:**
-  - Add a **Reseller Quotas** management card (visible to `Admin` / `SuperAdmin`) listing all `Reseller` accounts with inline controls to set `Max Users`, `Max Traffic (GB)`, and `Credit Balance` via `PUT /api/v1/resellers/quotas`, plus current usage progress bars.
-
-### 5.2 Consolidate Subscriptions & Users Navigation
-- **Files:** `web/src/App.tsx`, `web/src/components/layout/AppShell.tsx`, `web/src/pages/SubscriptionsPage.tsx`, `web/src/pages/UsersPage.tsx`
-- **Work:**
-  - Unify duplicate subscription creation/listing flows by keeping `UsersPage.tsx` as the single source of truth for clients & subscriptions, and repurpose or redirect `/subscriptions` cleanly (or turn it into a dedicated Subscription Templates & Public Portal Settings view) so operators aren't split between two overlapping tables.
-
-### 5.3 In-Panel TLS Certificate Auto-Renewal Loop
-- **Files:** `crates/didvan-server/src/routes/system.rs`, `crates/didvan-server/src/main.rs`
-- **Work:**
-  - Add a background renewal task (`spawn_tls_renewal_task`, running every 12 hours) that inspects the configured panel TLS certificate (`DIDVAN_TLS_CERT`) expiry date.
-  - When remaining validity drops below 48 hours (for short-lived IP certs) or 15 days (for domain certs), automatically re-run ACME renewal (or `acme.sh --renew`) and trigger graceful reload/restart with an alert notification.
-
----
-
-## Phase 6: First-Class Multi-User DNS Tunnel Inbounds (DNSTT, VayDNS, NoizDNS, SlipStream, MasterDNS, Iodine)
-
-> **Goal:** Expose all 6 Zurvan Core DNS Tunnel protocols directly in Didvan's Inbound list and Inbound Editor Modal, with **user-configurable DNS resolvers**, full **multi-user client bindings** (`users = [{ id, token }]` + live hot-add/remove), and exact **Zurvan Core-compatible `dnst://` share URIs**.
-
-### 6.1 Promote All 6 DNS Tunnel Protocols in Inbound Protocol Registry
-- **Files:** `web/src/components/inbounds/InboundEditorModal.tsx`, `web/src/pages/InboundsPage.tsx`, `crates/didvan-server/src/config_gen.rs`, `crates/didvan-server/src/share_uri.rs`, `crates/didvan-server/src/routes/ops.rs`
-- **Work:**
-  - Add all 6 DNS tunnel protocols directly to `ALL_PROTOCOLS` in `InboundEditorModal.tsx` (instead of hiding them under a single generic `dns-tunnel` entry):
-    1. `dnstt` — **DNSTT (DNS Tunnel)**
-    2. `vaydns` — **VayDNS (DNS Tunnel)**
-    3. `noizdns` — **NoizDNS (DNS Tunnel)**
-    4. `slipstream` — **SlipStream (QUIC over DNS)**
-    5. `masterdns` — **MasterDNS (DNS Tunnel)**
-    6. `iodine` — **Iodine (DNS Tunnel)**
-  - Keep backwards compatibility for existing `protocol = "dns-tunnel"` records by reading `settings.dns_protocol`.
-  - Ensure `nftables_preview` in `routes/ops.rs` opens **UDP** (`udp dport <port> accept`) for all 6 DNS tunnel protocols (default port `53` or custom UDP port).
-
-### 6.2 User-Configurable DNS Resolvers & Per-Protocol Settings UI
-- **Files:** `web/src/components/inbounds/InboundEditorModal.tsx`
-- **Work:**
-  - When any of the 6 DNS tunnel protocols is selected, render a dedicated **Protocol** tab with:
-    - **Tunnel Domain** (`domain`, e.g., `t.example.com` — required, NS record domain delegated to this server).
-    - **Client DNS Resolvers** (`resolvers`, required user-supplied field — supports one or more comma-separated UDP/DoH/DoT resolvers such as `8.8.8.8:53, 1.1.1.1:53`, `https://dns.google/dns-query`, `tls://1.1.1.1:853`, with quick-fill chips for common public resolvers and clear helper text explaining that the operator/user sets the resolver(s) used by clients).
-    - **Resolver Schedule** (`schedule`: `round-robin`, `random`, `latency` / `failover`).
-    - **Record Type** (`record_type`: `TXT`, `NULL`, `A`, `AAAA`, `CNAME`, `MX`, `SRV` depending on protocol).
-    - **Noise Keypair** (`private_key` + `public_key`) with 1-click **Generate DNSTT Keys** button (`api.zurvanKeygenStructured("dnstt")`) for `dnstt`, `vaydns`, `noizdns`.
-    - **VayDNS / NoizDNS tuning:** `clientid_size`, `max_qname_len`, `dnstt_compat` (`<Switch />`).
-    - **SlipStream TLS/QUIC settings:** `alpn`, `sni`, certificate picker / auto self-signed PEM cert.
-    - **MasterDNS / Iodine settings:** `mkey` (pre-shared master key with 1-click random generator) and `encryption` cipher selector (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`, `xor`, `none`).
-  - Default port suggestion to `53` (or high UDP port like `5300` if 53 is occupied) and display UDP transport badge clearly in `InboundsPage.tsx`.
-
-### 6.3 Zurvan Core `zurvan.toml` Synthesis & Multi-User Live Sync
-- **Files:** `crates/didvan-server/src/config_gen.rs`, `crates/didvan-server/src/sync.rs`, `crates/didvan-server/src/routes/ops.rs`
-- **Work:**
-  - Emit exact Zurvan Core Build 83 `[[inbounds]]` TOML for all 6 protocols:
-    ```toml
-    [[inbounds]]
-    tag = "..."
-    type = "dns-tunnel"
-    listen = "0.0.0.0"
-    port = 53
-    protocol = "dnstt" # or vaydns | noizdns | slipstream | masterdns | iodine
-    domain = "t.example.com"
-    private_key = "..."
-    record_type = "TXT"
-    clientid_size = 8
-    max_qname_len = 250
-    dnstt_compat = false
-    mkey = "..."
-    encryption = "..."
-    alpn = "..."
-    users = [
-      { id = "alice", token = "<user-sub-token>" },
-    ]
-    ```
-  - Wire `sync_user_live_add` and `sync_user_live_remove` in `sync.rs` to push/revoke DNS tunnel client auth tokens (`token`) on Zurvan Core via `POST /api/v1/users` and `DELETE /api/v1/users/{id}` so creating, editing, or suspending a client immediately updates all bound DNS tunnel inbounds without dropping active tunnels.
-
-### 6.4 Exact Zurvan-Compatible `dnst://` Client Share URIs & Resolver Override
-- **Files:** `crates/didvan-server/src/share_uri.rs`, `web/src/pages/PublicPortalPage.tsx`, `web/src/pages/UsersPage.tsx`
-- **Work:**
-  - Fix `build_dns_tunnel_uri()` in `crates/didvan-server/src/share_uri.rs` to match Zurvan Core's exact `dnst://` parser format (`zurvan-config/src/share_uri.rs`):
-    ```text
-    dnst://{domain}/{protocol}/custom?token={user_token}&pubkey={pubkey}&resolvers={user_resolvers}&record-type={rt}&clientid-size={cid}&qname-len={ql}&dnstt-compat=1&alpn={alpn}&sni={sni}&mkey={mkey}&encryption={enc}&schedule={schedule}#{label}
-    ```
-  - Always include the operator-configured `resolvers` (never silently force the server's own IP as the resolver unless the user explicitly left it blank).
-  - On `UsersPage.tsx` (client share links drawer) and `PublicPortalPage.tsx` (end-user portal), allow the user to optionally enter a custom DNS resolver override (e.g., a local ISP/network DNS resolver) that live-updates the `resolvers=` query parameter in the copied `dnst://` URI and QR code.
-  - Add unit tests in `share_uri.rs` verifying `dnst://` URIs for all 6 protocols (`dnstt`, `vaydns`, `noizdns`, `slipstream`, `masterdns`, `iodine`) round-trip cleanly with Zurvan Core's parser.
-
----
-
-## Phase 7: Full Verification & Release Readiness
-
+- **Backend Tests (`cargo test --workspace`):**
+  - Unit tests for `is_browser_request`:
+    - Chrome / Firefox / Safari (`Accept: text/html`) → returns HTML SPA (`200 OK`, `content-type: text/html`).
+    - Explicit `?format=base64` / `?format=clash` / `?format=singbox` / `?format=zurvan` / `?format=raw` from a browser → returns raw subscription payload.
+    - Proxy clients (`v2rayN`, `ClashMeta`, `mihomo`, `sing-box`, `SFA`, `HiddifyNext`, `Shadowrocket`, `Streisand`, `Zurvan`, `curl`) → returns raw subscription payload + `subscription-userinfo` header.
+  - Route test verifying `/sub/{token}` and `/api/v1/public/sub/{token}` remain reachable when `DIDVAN_IP_ALLOWLIST` and custom `DIDVAN_PANEL_PATH` are set.
 - **Rust Quality Gates:**
-  - `cargo clippy --workspace --all-targets -- -D warnings` (zero warnings, Edition 2024, `deny(unsafe_code)`, `deny(unwrap_used)`, `deny(expect_used)`, `deny(panic)`).
-  - `cargo test --workspace` (unit + integration tests covering IP limit enforcement, reseller quotas, notification dispatch, passkeys, multi-node traffic, and all 6 DNS tunnel protocols).
+  - `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings).
+  - `cargo test --workspace` (all green).
 - **Frontend Quality Gates:**
   - `pnpm --dir web build` (`tsc --noEmit && vite build` with 0 errors).
-  - Strict `AGENTS.md` audit: zero code comments, exact 5-color palette, no translucent badges, no left accent bars, Title Case labels, smooth Motion transitions.
-- **Live Server Verification:**
-  - Commit & push to `master`, trigger `release.yml` with `tag=v0.1.0`, deploy to test server, and verify live real-delay pings (including `vless-grpc-tls`, `vless-reality-vision`, and DNS tunnel inbound synthesis).
+  - `AGENTS.md` compliance check: zero code comments, exact 5-color palette, no translucent badges, no left accent bars, Title Case labels, smooth Motion transitions, mobile responsiveness with zero horizontal scroll.
