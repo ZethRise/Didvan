@@ -287,6 +287,24 @@ fn derive_x25519_public_b64url(private_key_b64: &str) -> Option<String> {
     Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes()))
 }
 
+fn should_allow_insecure(tls: &Value, host: &str, sni: &str) -> bool {
+    if tls
+        .get("allow_insecure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let trimmed_sni = sni.trim();
+    if trimmed_sni.is_empty() || trimmed_sni.eq_ignore_ascii_case(host.trim()) {
+        return false;
+    }
+    let cert_path = json_str(tls, "cert_path")
+        .or_else(|| json_str(tls, "certificate_path"))
+        .unwrap_or("");
+    cert_path.is_empty() || cert_path.ends_with("/panel.crt")
+}
+
 fn push_security_params(params: &mut Vec<String>, tls: &Value, host: &str, security: &str) {
     let is_grpc = params.iter().any(|p| p == "type=grpc");
     params.push(format!("security={security}"));
@@ -318,11 +336,7 @@ fn push_security_params(params: &mut Vec<String>, tls: &Value, host: &str, secur
             if !alpn.is_empty() {
                 params.push(format!("alpn={}", url_encode(&alpn.join(","))));
             }
-            if tls
-                .get("allow_insecure")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            if should_allow_insecure(tls, host, &sni) {
                 params.push("allowInsecure=1".to_owned());
             }
             if tls.get("ech").and_then(Value::as_bool).unwrap_or(false) {
@@ -398,7 +412,8 @@ fn build_vmess_uri(
         ""
     };
 
-    let payload = serde_json::json!({
+    let allow_insecure = security == "tls" && should_allow_insecure(tls, host, &sni);
+    let mut payload = serde_json::json!({
         "v": "2",
         "ps": raw_label,
         "add": host,
@@ -415,6 +430,9 @@ fn build_vmess_uri(
         "alpn": alpn,
         "fp": fp,
     });
+    if allow_insecure && let Some(obj) = payload.as_object_mut() {
+        obj.insert("allowInsecure".to_owned(), Value::Bool(true));
+    }
     let json_text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
     format!("vmess://{}", STANDARD.encode(json_text))
 }
@@ -1074,7 +1092,7 @@ pub fn render_subscription(
                     let _ = writeln!(toml, "enabled = true");
                     let _ = writeln!(toml, "server_name = \"{}\"", escape_toml(&sni));
                     let _ = writeln!(toml, "fingerprint = \"{}\"", escape_toml(fp));
-                    if tls.get("allow_insecure").and_then(Value::as_bool).unwrap_or(false) {
+                    if security == "tls" && should_allow_insecure(&tls, host, &sni) {
                         let _ = writeln!(toml, "insecure = true");
                     }
                     let alpn = parse_csv_or_array(&tls, "alpn", "alpn");
