@@ -1,7 +1,8 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum_extra::extract::Host;
 use chrono::{Duration, Utc};
 use didvan_shared::{
     AdminRole, CreateSubscriptionRequest, PublicSubPortalData, ShareUriItem, SubscriptionProfile,
@@ -20,14 +21,73 @@ pub struct SubFormatQuery {
     pub format: Option<String>,
 }
 
-fn extract_host(headers: &HeaderMap) -> String {
-    headers
-        .get(header::HOST)
+fn detect_local_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if !ip.is_loopback() && !ip.is_unspecified() {
+        Some(ip.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_non_public_host(h: &str) -> bool {
+    h.is_empty() || matches!(h, "127.0.0.1" | "localhost" | "0.0.0.0" | "::1" | "[::1]")
+}
+
+fn strip_port(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((v6, _)) = rest.split_once(']')
+    {
+        return v6;
+    }
+    trimmed.split(':').next().unwrap_or(trimmed)
+}
+
+pub fn resolve_panel_host(host_hdr: Option<&str>, headers: &HeaderMap, uri: &Uri) -> String {
+    let candidates = [
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .map(strip_port),
+        host_hdr.map(strip_port),
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(strip_port),
+        uri.host(),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if !is_non_public_host(cand) {
+            return cand.to_owned();
+        }
+    }
+    if let Ok(tls_host) = std::env::var("DIDVAN_TLS_HOST") {
+        let clean = strip_port(&tls_host);
+        if !is_non_public_host(clean) {
+            return clean.to_owned();
+        }
+    }
+    if let Some(ip) = detect_local_ipv4() {
+        return ip;
+    }
+    "127.0.0.1".to_owned()
+}
+
+fn panel_scheme(headers: &HeaderMap) -> &'static str {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.split(':').next())
-        .filter(|h| !h.is_empty())
-        .unwrap_or("127.0.0.1")
-        .to_owned()
+        && proto.eq_ignore_ascii_case("https")
+    {
+        return "https";
+    }
+    if std::env::var("DIDVAN_TLS_CERT").is_ok_and(|p| !p.trim().is_empty()) {
+        return "https";
+    }
+    "http"
 }
 
 pub async fn list_subscriptions(
@@ -94,7 +154,9 @@ pub async fn delete_subscription(
 pub async fn subscription_uris(
     State(state): State<AppState>,
     auth: AuthContext,
+    req_host: Option<Host>,
     headers: HeaderMap,
+    uri: Uri,
     Path(token): Path<String>,
 ) -> Result<Json<Vec<ShareUriItem>>, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
@@ -105,13 +167,16 @@ pub async fn subscription_uris(
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
     let bindings = state.db.list_all_user_inbound_bindings().await?;
-    let host = extract_host(&headers);
+    let host_str = req_host.as_ref().map(|h| h.0.as_str());
+    let host = resolve_panel_host(host_str, &headers, &uri);
     Ok(Json(build_share_uris(&host, None, &sub, &inbounds, &bindings)))
 }
 
 pub async fn public_portal_data(
     State(state): State<AppState>,
+    req_host: Option<Host>,
     headers: HeaderMap,
+    uri: Uri,
     Path(token): Path<String>,
 ) -> Result<Json<PublicSubPortalData>, ApiError> {
     let sub = state
@@ -121,11 +186,13 @@ pub async fn public_portal_data(
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
     let bindings = state.db.list_all_user_inbound_bindings().await?;
-    let host = extract_host(&headers);
-    let full_host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1:8443");
+    let host_str = req_host.as_ref().map(|h| h.0.as_str());
+    let host = resolve_panel_host(host_str, &headers, &uri);
+    let scheme = panel_scheme(&headers);
+    let full_host = host_str
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| host.clone(), ToOwned::to_owned);
     let uris = build_share_uris(&host, None, &sub, &inbounds, &bindings);
 
     Ok(Json(PublicSubPortalData {
@@ -134,14 +201,16 @@ pub async fn public_portal_data(
         traffic_limit_bytes: sub.traffic_limit_bytes,
         traffic_used_bytes: sub.traffic_used_bytes,
         expire_at: sub.expire_at,
-        sub_url: format!("http://{full_host}/sub/{token}"),
+        sub_url: format!("{scheme}://{full_host}/sub/{token}"),
         uris,
     }))
 }
 
 pub async fn public_sub_endpoint(
     State(state): State<AppState>,
+    req_host: Option<Host>,
     headers: HeaderMap,
+    uri: Uri,
     Path(token): Path<String>,
     Query(query): Query<SubFormatQuery>,
 ) -> Result<Response, ApiError> {
@@ -152,7 +221,8 @@ pub async fn public_sub_endpoint(
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
     let bindings = state.db.list_all_user_inbound_bindings().await?;
-    let host = extract_host(&headers);
+    let host_str = req_host.as_ref().map(|h| h.0.as_str());
+    let host = resolve_panel_host(host_str, &headers, &uri);
 
     let ua = headers
         .get(header::USER_AGENT)

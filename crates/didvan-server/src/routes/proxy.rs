@@ -1,6 +1,7 @@
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum_extra::extract::Host;
 use chrono::{Duration, Utc};
 use didvan_shared::{
     AdminRole, AlertSeverity, CertificateView, CliCommandOutput, ConfigRevisionDetail,
@@ -93,7 +94,9 @@ pub async fn update_inbound(
 pub async fn preview_inbound(
     State(state): State<AppState>,
     _auth: AuthContext,
+    req_host: Option<Host>,
     headers: HeaderMap,
+    uri: Uri,
     Json(req): Json<UpsertInboundRequest>,
 ) -> Result<Json<InboundPreviewResponse>, ApiError> {
     let now = Utc::now();
@@ -165,13 +168,9 @@ pub async fn preview_inbound(
         warnings.push("Shadowsocks 2022 requires a base64 server iPSK.".to_owned());
     }
 
-    let panel_host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.split(':').next())
-        .filter(|h| !h.is_empty())
-        .unwrap_or("example.com");
-    let host = resolve_share_host(&temp_ib, panel_host, None);
+    let host_str = req_host.as_ref().map(|h| h.0.as_str());
+    let panel_host = crate::routes::subscriptions::resolve_panel_host(host_str, &headers, &uri);
+    let host = resolve_share_host(&temp_ib, &panel_host, None);
     let sample_sub = SubscriptionProfile {
         id: Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888),
         username: "client".to_owned(),
