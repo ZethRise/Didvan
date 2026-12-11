@@ -13,7 +13,7 @@
   <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/core-Zurvan%20Core-F08700?style=for-the-badge" alt="Powered by Zurvan Core"></a>
   <a href="#architecture"><img src="https://img.shields.io/badge/stack-Rust%20%7C%20TypeScript%207-1D1D1D?style=for-the-badge" alt="Rust and TypeScript 7"></a>
   <a href="https://github.com/ZethRise/Didvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Didvan?style=for-the-badge&color=007BB5" alt="GitHub Stars"></a>
-  <a href="https://www.mozilla.org/en-US/MPL/2.0/"><img src="https://img.shields.io/badge/license-MPL--2.0-6E6E6E?style=for-the-badge" alt="MPL-2.0 License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-6E6E6E?style=for-the-badge" alt="AGPL-3.0 License"></a>
 </p>
 
 > [!WARNING]
@@ -185,7 +185,7 @@ Do not disclose security vulnerabilities in public issues. Send private reports 
 
 ## License
 
-Didvan is licensed under the **Mozilla Public License 2.0 (MPL-2.0)**.
+Didvan is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [LICENSE](LICENSE)).
 
 ## Credits
 
