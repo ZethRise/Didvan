@@ -1,4 +1,4 @@
-import { KeyRound, Terminal } from "lucide-react";
+import { Fingerprint, KeyRound, Terminal } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
@@ -365,6 +365,71 @@ export function AuthPage({
                       : t("auth.submit_setup")}
                 </Button>
               </motion.div>
+
+              {initialized && typeof window !== "undefined" && Boolean(window.PublicKeyCredential) && (
+                <motion.div variants={STAGGER_ITEM} whileTap={{ scale: 0.98 }} transition={SPRING_TACTILE}>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="lg"
+                    className="w-full h-11 text-sm"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setErrorMsg(null);
+                      setSubmitting(true);
+                      try {
+                        const fromB64 = (raw: string): Uint8Array => {
+                          const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+                          const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+                          const bin = atob(padded);
+                          const out = new Uint8Array(bin.length);
+                          for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+                          return out;
+                        };
+                        const toB64 = (buf: ArrayBuffer): string => {
+                          const bytes = new Uint8Array(buf);
+                          let bin = "";
+                          for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+                          return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+                        };
+                        const start = await api.passkeyLoginStart(username.trim() || undefined);
+                        const assertion = (await navigator.credentials.get({
+                          publicKey: {
+                            challenge: fromB64(start.challenge) as BufferSource,
+                            rpId: window.location.hostname,
+                            allowCredentials: start.allow_credentials.map((id) => ({
+                              type: "public-key",
+                              id: fromB64(id) as BufferSource,
+                            })),
+                            userVerification: "preferred",
+                            timeout: 60_000,
+                          },
+                        })) as PublicKeyCredential | null;
+                        if (!assertion) {
+                          setErrorMsg("Passkey authentication cancelled");
+                          return;
+                        }
+                        const resp = assertion.response as AuthenticatorAssertionResponse;
+                        const res = await api.passkeyLoginFinish({
+                          credential_id: assertion.id,
+                          client_data_json_b64: toB64(resp.clientDataJSON),
+                          authenticator_data_b64: toB64(resp.authenticatorData),
+                          signature_b64: toB64(resp.signature),
+                        });
+                        setCsrfToken(res.csrf_token);
+                        onAuthenticated(res.admin);
+                      } catch (err) {
+                        setErrorMsg(err instanceof Error ? err.message : "Passkey login failed");
+                      } finally {
+                        setSubmitting(false);
+                      }
+                    }}
+                  >
+                    <Fingerprint className="h-4 w-4" strokeWidth={1.75} />
+                    Sign In With Passkey
+                  </Button>
+                </motion.div>
+              )}
             </form>
           </motion.div>
         </Card>

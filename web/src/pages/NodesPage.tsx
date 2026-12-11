@@ -11,7 +11,7 @@ import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primiti
 import { AppSelect } from "@/components/ui/select";
 import { opsApi } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
-import { formatLabel } from "@/lib/utils";
+import { formatBytes, formatLabel } from "@/lib/utils";
 
 const CITY_PRESETS: Array<{
   label: string;
@@ -231,6 +231,16 @@ export function NodesPage() {
                           </span>
                         )}
                       </div>
+                      {!n.is_local &&
+                        ((n.cpu_percent ?? 0) > 0 ||
+                          (n.memory_used_bytes ?? 0) > 0 ||
+                          (n.active_connections ?? 0) > 0) && (
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#6E6E6E]">
+                            <span>CPU {(n.cpu_percent ?? 0).toFixed(1)}%</span>
+                            <span>RAM {formatBytes(n.memory_used_bytes ?? 0)}</span>
+                            <span>{n.active_connections ?? 0} Conns</span>
+                          </div>
+                        )}
                     </div>
                   </div>
                   {!n.is_local && (

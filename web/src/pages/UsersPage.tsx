@@ -62,6 +62,7 @@ export function UsersPage() {
   const [editInboundIds, setEditInboundIds] = useState<string[]>([]);
   const [editRotateToken, setEditRotateToken] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
+  const [customDnsResolver, setCustomDnsResolver] = useState("");
 
   const openEditModal = async (u: UserRecord) => {
     setEditUser(u);
@@ -861,13 +862,37 @@ export function UsersPage() {
               {infoUris.length > 0 && (
                 <div className="space-y-2 pt-2 border-t border-[#6E6E6E]/25">
                   <div className="text-xs font-medium text-[#6E6E6E]">Inbound Share Links</div>
-                  {infoUris.map((item) => (
-                    <CopyableField
-                      key={item.tag}
-                      label={`${item.tag} (${item.protocol})`}
-                      value={item.uri}
-                    />
-                  ))}
+                  {infoUris.some((u) => u.uri.startsWith("dnst://")) && (
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#FDFDFD]/75">
+                        Custom DNS Resolver Override (Optional)
+                      </label>
+                      <Input
+                        value={customDnsResolver}
+                        onChange={(e) => setCustomDnsResolver(e.target.value)}
+                        placeholder="e.g. 8.8.8.8:53 or local ISP DNS IP:53"
+                        className="h-8 font-mono text-xs"
+                      />
+                    </div>
+                  )}
+                  {infoUris.map((item) => {
+                    let finalUri = item.uri;
+                    const cleanRes = customDnsResolver.trim();
+                    if (cleanRes && finalUri.startsWith("dnst://")) {
+                      const [withoutHash, hash] = finalUri.split("#");
+                      const [base, query] = withoutHash.split("?");
+                      const params = new URLSearchParams(query ?? "");
+                      params.set("resolvers", cleanRes);
+                      finalUri = `${base}?${params.toString()}${hash ? `#${hash}` : ""}`;
+                    }
+                    return (
+                      <CopyableField
+                        key={item.tag}
+                        label={`${item.tag} (${formatLabel(item.protocol)})`}
+                        value={finalUri}
+                      />
+                    );
+                  })}
                 </div>
               )}
             </motion.div>

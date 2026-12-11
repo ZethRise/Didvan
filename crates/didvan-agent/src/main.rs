@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use clap::Parser;
-use didvan_shared::{AgentHeartbeatRequest, AgentSyncResponse};
+use didvan_shared::{
+    AgentHeartbeatRequest, AgentSyncResponse, AgentTrafficDelta, AgentTrafficReportRequest,
+    ZurvanStatsResponse,
+};
 use sysinfo::System;
 use tracing::{info, warn};
 
@@ -23,6 +26,7 @@ struct AgentArgs {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -35,9 +39,11 @@ async fn main() {
     let base = args.controller_url.trim_end_matches('/');
     let heartbeat_url = format!("{base}/api/v1/agent/heartbeat");
     let sync_url = format!("{base}/api/v1/agent/sync");
+    let traffic_url = format!("{base}/api/v1/agent/traffic");
     let zurvan_base = args.zurvan_api_url.trim_end_matches('/');
     let zurvan_reload_url = format!("{zurvan_base}/api/v1/reload");
     let zurvan_health_url = format!("{zurvan_base}/health");
+    let zurvan_stats_url = format!("{zurvan_base}/api/v1/stats?reset=true");
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
@@ -77,6 +83,46 @@ async fn main() {
         }
         if let Err(err) = req.send().await {
             warn!(error = %err, "controller heartbeat failed; retrying next interval");
+        }
+
+        if let Ok(resp) = client.get(&zurvan_stats_url).send().await
+            && resp.status().is_success()
+            && let Ok(stats) = resp.json::<ZurvanStatsResponse>().await
+        {
+            let users: Vec<AgentTrafficDelta> = stats
+                .users
+                .into_iter()
+                .filter(|u| u.bytes_up > 0 || u.bytes_down > 0)
+                .map(|u| AgentTrafficDelta {
+                    name: u.name,
+                    bytes_up: u.bytes_up,
+                    bytes_down: u.bytes_down,
+                })
+                .collect();
+            let inbounds: Vec<AgentTrafficDelta> = stats
+                .inbounds
+                .into_iter()
+                .filter(|i| i.bytes_up > 0 || i.bytes_down > 0)
+                .map(|i| AgentTrafficDelta {
+                    name: i.name,
+                    bytes_up: i.bytes_up,
+                    bytes_down: i.bytes_down,
+                })
+                .collect();
+            if !users.is_empty() || !inbounds.is_empty() {
+                let report = AgentTrafficReportRequest {
+                    node_name: args.node_name.clone(),
+                    users,
+                    inbounds,
+                };
+                let mut tr_req = client.post(&traffic_url).json(&report);
+                if let Some(key) = args.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                    tr_req = tr_req.bearer_auth(key.trim());
+                }
+                if let Err(err) = tr_req.send().await {
+                    warn!(error = %err, "failed to report traffic deltas to controller");
+                }
+            }
         }
 
         let mut sync_req = client.get(&sync_url);

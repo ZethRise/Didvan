@@ -250,6 +250,38 @@ export const api = {
       body: JSON.stringify(req),
     }),
   deletePasskey: (id: string) => apiFetch<void>(`/auth/passkeys/${id}`, { method: "DELETE" }),
+  passkeyRegisterStart: () =>
+    apiFetch<{
+      challenge: string;
+      user_id: string;
+      username: string;
+      exclude_credentials: string[];
+    }>("/auth/passkeys/register/start", { method: "POST" }),
+  passkeyRegisterFinish: (req: {
+    label: string;
+    credential_id: string;
+    client_data_json_b64: string;
+    public_key_spki_b64: string;
+  }) =>
+    apiFetch<PasskeyCredentialView>("/auth/passkeys/register/finish", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  passkeyLoginStart: (username?: string) =>
+    apiFetch<{ challenge: string; allow_credentials: string[] }>("/auth/passkeys/login/start", {
+      method: "POST",
+      body: JSON.stringify({ username: username || null }),
+    }),
+  passkeyLoginFinish: (req: {
+    credential_id: string;
+    client_data_json_b64: string;
+    authenticator_data_b64: string;
+    signature_b64: string;
+  }) =>
+    apiFetch<LoginResponse>("/auth/passkeys/login/finish", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
 };
 
 export interface StructuredKeygenResponse {
@@ -576,6 +608,9 @@ export interface NodeRecord {
   country_code: string | null;
   lat: number | null;
   lon: number | null;
+  active_connections?: number;
+  cpu_percent?: number;
+  memory_used_bytes?: number;
   last_seen_at: string | null;
   created_at: string;
 }
@@ -633,6 +668,14 @@ export interface NftablesPreviewResponse {
   port_count: number;
 }
 
+export interface ResellerQuotaView {
+  admin_id: string;
+  max_users: number;
+  max_traffic_gb: number;
+  credit_balance: number;
+  updated_at: string;
+}
+
 export const opsApi = {
   listUsers: () => apiFetch<UserRecord[]>("/users"),
   createUser: (req: {
@@ -677,6 +720,17 @@ export const opsApi = {
     reset_strategy: string;
   }) => apiFetch<PlanPresetRecord>("/presets", { method: "POST", body: JSON.stringify(req) }),
   deletePreset: (id: string) => apiFetch<void>(`/presets/${id}`, { method: "DELETE" }),
+  listResellerQuotas: () => apiFetch<ResellerQuotaView[]>("/resellers/quotas"),
+  upsertResellerQuota: (req: {
+    admin_id: string;
+    max_users: number;
+    max_traffic_gb: number;
+    credit_balance: number;
+  }) =>
+    apiFetch<ResellerQuotaView>("/resellers/quotas", {
+      method: "PUT",
+      body: JSON.stringify(req),
+    }),
 
   listNotifications: () => apiFetch<NotificationChannelView[]>("/notifications"),
   createNotification: (req: {

@@ -151,6 +151,34 @@ pub async fn delete_subscription(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn build_fleet_share_uris(
+    host: &str,
+    nodes: &[didvan_shared::NodeRecord],
+    sub: &SubscriptionProfile,
+    inbounds: &[didvan_shared::InboundRecord],
+    bindings: &[didvan_shared::UserInboundBinding],
+) -> Vec<ShareUriItem> {
+    let mut uris = build_share_uris(host, None, sub, inbounds, bindings);
+    for node in nodes {
+        if node.is_local || node.status != "online" || is_non_public_host(&node.address) {
+            continue;
+        }
+        let mut node_uris = build_share_uris(&node.address, Some(&node.address), sub, inbounds, bindings);
+        let prefix = node.country_code.as_deref().map_or_else(
+            || node.name.clone(),
+            |cc| format!("{} · {}", cc.to_uppercase(), node.name),
+        );
+        for item in &mut node_uris {
+            item.tag = format!("{prefix} / {}", item.tag);
+            if let Some((base, frag)) = item.uri.rsplit_once('#') {
+                item.uri = format!("{base}#{prefix}%20-%20{frag}");
+            }
+        }
+        uris.extend(node_uris);
+    }
+    uris
+}
+
 pub async fn subscription_uris(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -167,9 +195,10 @@ pub async fn subscription_uris(
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
     let bindings = state.db.list_all_user_inbound_bindings().await?;
+    let nodes = state.db.list_nodes().await.unwrap_or_default();
     let host_str = req_host.as_ref().map(|h| h.0.as_str());
     let host = resolve_panel_host(host_str, &headers, &uri);
-    Ok(Json(build_share_uris(&host, None, &sub, &inbounds, &bindings)))
+    Ok(Json(build_fleet_share_uris(&host, &nodes, &sub, &inbounds, &bindings)))
 }
 
 pub async fn public_portal_data(
@@ -186,6 +215,7 @@ pub async fn public_portal_data(
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
     let bindings = state.db.list_all_user_inbound_bindings().await?;
+    let nodes = state.db.list_nodes().await.unwrap_or_default();
     let host_str = req_host.as_ref().map(|h| h.0.as_str());
     let host = resolve_panel_host(host_str, &headers, &uri);
     let scheme = panel_scheme(&headers);
@@ -193,7 +223,7 @@ pub async fn public_portal_data(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| host.clone(), ToOwned::to_owned);
-    let uris = build_share_uris(&host, None, &sub, &inbounds, &bindings);
+    let uris = build_fleet_share_uris(&host, &nodes, &sub, &inbounds, &bindings);
 
     Ok(Json(PublicSubPortalData {
         username: sub.username,
@@ -221,6 +251,7 @@ pub async fn public_sub_endpoint(
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
     let bindings = state.db.list_all_user_inbound_bindings().await?;
+    let nodes = state.db.list_nodes().await.unwrap_or_default();
     let host_str = req_host.as_ref().map(|h| h.0.as_str());
     let host = resolve_panel_host(host_str, &headers, &uri);
 
@@ -242,7 +273,25 @@ pub async fn public_sub_endpoint(
         }
     });
 
-    let (content_type, body) = render_subscription(format, &host, None, &sub, &inbounds, &bindings);
+    let (content_type, body) = if format == "base64" || format == "raw" {
+        use base64::Engine;
+        let all_uris = build_fleet_share_uris(&host, &nodes, &sub, &inbounds, &bindings);
+        let raw = all_uris
+            .into_iter()
+            .map(|u| u.uri)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if format == "raw" {
+            ("text/plain; charset=utf-8", raw)
+        } else {
+            (
+                "text/plain; charset=utf-8",
+                base64::engine::general_purpose::STANDARD.encode(raw.as_bytes()),
+            )
+        }
+    } else {
+        render_subscription(format, &host, None, &sub, &inbounds, &bindings)
+    };
     let expire_ts = sub.expire_at.map_or(0, |dt| dt.timestamp());
     let userinfo = format!(
         "upload=0; download={}; total={}; expire={expire_ts}",

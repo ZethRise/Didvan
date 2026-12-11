@@ -28,6 +28,19 @@ pub fn api_router() -> Router<AppState> {
             get(auth::list_passkeys).post(auth::create_passkey),
         )
         .route("/auth/passkeys/{id}", delete(auth::delete_passkey))
+        .route(
+            "/auth/passkeys/register/start",
+            post(auth::passkey_register_start),
+        )
+        .route(
+            "/auth/passkeys/register/finish",
+            post(auth::passkey_register_finish),
+        )
+        .route("/auth/passkeys/login/start", post(auth::passkey_login_start))
+        .route(
+            "/auth/passkeys/login/finish",
+            post(auth::passkey_login_finish),
+        )
         .route("/admins", get(auth::list_admins).post(auth::create_admin))
         .route("/admins/{id}", delete(auth::delete_admin))
         .route("/audit-logs", get(auth::list_audit_logs))
@@ -126,6 +139,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/nodes", get(ops::list_nodes).post(ops::create_node))
         .route("/nodes/{id}", delete(ops::delete_node))
         .route("/agent/heartbeat", post(ops::agent_heartbeat))
+        .route("/agent/traffic", post(ops::agent_traffic_report))
         .route("/agent/sync", get(ops::agent_sync))
         .route("/diagnostics/route-trace", post(ops::trace_route))
         .route(

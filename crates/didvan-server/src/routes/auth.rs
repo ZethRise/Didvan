@@ -576,3 +576,278 @@ pub async fn delete_passkey(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[derive(Debug, serde::Serialize)]
+pub struct PasskeyRegisterStartResponse {
+    pub challenge: String,
+    pub user_id: String,
+    pub username: String,
+    pub exclude_credentials: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyRegisterFinishRequest {
+    pub label: String,
+    pub credential_id: String,
+    pub client_data_json_b64: String,
+    pub public_key_spki_b64: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyLoginStartRequest {
+    pub username: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct PasskeyLoginStartResponse {
+    pub challenge: String,
+    pub allow_credentials: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PasskeyLoginFinishRequest {
+    pub credential_id: String,
+    pub client_data_json_b64: String,
+    pub authenticator_data_b64: String,
+    pub signature_b64: String,
+}
+
+fn decode_b64_flex(raw: &str) -> Result<Vec<u8>, ApiError> {
+    use base64::Engine;
+    let trimmed = raw.trim();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
+        .map_err(|_| ApiError::BadRequest("invalid base64 payload".to_owned()))
+}
+
+fn verify_passkey_signature(
+    spki_der: &[u8],
+    auth_data: &[u8],
+    client_data_json: &[u8],
+    signature: &[u8],
+) -> Result<(), ApiError> {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
+    use sha2::{Digest, Sha256};
+
+    let client_hash = Sha256::digest(client_data_json);
+    let mut signed_data = Vec::with_capacity(auth_data.len() + client_hash.len());
+    signed_data.extend_from_slice(auth_data);
+    signed_data.extend_from_slice(&client_hash);
+
+    if spki_der.len() == 91 && spki_der[26] == 0x04 {
+        let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki_der[26..]);
+        key.verify(&signed_data, signature)
+            .map_err(|_| ApiError::Unauthorized("passkey ES256 signature verification failed".to_owned()))
+    } else if spki_der.len() == 44 {
+        let key = UnparsedPublicKey::new(&ED25519, &spki_der[12..]);
+        key.verify(&signed_data, signature)
+            .map_err(|_| ApiError::Unauthorized("passkey Ed25519 signature verification failed".to_owned()))
+    } else if spki_der.len() == 65 && spki_der[0] == 0x04 {
+        let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, spki_der);
+        key.verify(&signed_data, signature)
+            .map_err(|_| ApiError::Unauthorized("passkey ES256 signature verification failed".to_owned()))
+    } else {
+        Err(ApiError::BadRequest(
+            "unsupported passkey public key format (expected P-256 ES256 or Ed25519 SPKI)".to_owned(),
+        ))
+    }
+}
+
+pub async fn passkey_register_start(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<PasskeyRegisterStartResponse>, ApiError> {
+    let challenge = password::generate_token();
+    state
+        .passkey_challenges
+        .insert(challenge.clone(), (Some(auth.admin.id), std::time::Instant::now()));
+    let exclude_credentials = state
+        .db
+        .list_passkey_credential_ids(Some(auth.admin.id))
+        .await?;
+    Ok(Json(PasskeyRegisterStartResponse {
+        challenge,
+        user_id: auth.admin.id.to_string(),
+        username: auth.admin.username,
+        exclude_credentials,
+    }))
+}
+
+pub async fn passkey_register_finish(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    auth: AuthContext,
+    headers: HeaderMap,
+    Json(req): Json<PasskeyRegisterFinishRequest>,
+) -> Result<(StatusCode, Json<didvan_shared::PasskeyCredentialView>), ApiError> {
+    let client_data_bytes = decode_b64_flex(&req.client_data_json_b64)?;
+    let client_data: serde_json::Value = serde_json::from_slice(&client_data_bytes)
+        .map_err(|_| ApiError::BadRequest("invalid clientDataJSON".to_owned()))?;
+    if client_data.get("type").and_then(serde_json::Value::as_str) != Some("webauthn.create") {
+        return Err(ApiError::BadRequest("unexpected WebAuthn ceremony type".to_owned()));
+    }
+    let challenge = client_data
+        .get("challenge")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::BadRequest("missing challenge in clientDataJSON".to_owned()))?;
+    let Some((_, (expected_admin, created_at))) = state.passkey_challenges.remove(challenge) else {
+        return Err(ApiError::BadRequest("invalid or expired passkey challenge".to_owned()));
+    };
+    if expected_admin != Some(auth.admin.id) || created_at.elapsed() > std::time::Duration::from_secs(300) {
+        return Err(ApiError::BadRequest("passkey challenge expired".to_owned()));
+    }
+    let pk_bytes = decode_b64_flex(&req.public_key_spki_b64)?;
+    let label = if req.label.trim().is_empty() {
+        "Security Key"
+    } else {
+        req.label.trim()
+    };
+    let created = state
+        .db
+        .create_passkey(auth.admin.id, req.credential_id.trim(), &pk_bytes, label)
+        .await?;
+    let ip = client_ip(&headers, peer);
+    let _ = state
+        .db
+        .insert_audit_log(
+            Some(auth.admin.id),
+            Some(&auth.admin.username),
+            "auth.passkey_registered",
+            "admin",
+            Some(&created.id.to_string()),
+            &ip,
+            &format!("{{\"label\":\"{}\"}}", label.replace('"', "")),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn passkey_login_start(
+    State(state): State<AppState>,
+    Json(req): Json<PasskeyLoginStartRequest>,
+) -> Result<Json<PasskeyLoginStartResponse>, ApiError> {
+    let admin_id = if let Some(username) = req.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        state
+            .db
+            .get_admin_by_username(username)
+            .await?
+            .map(|a| a.id)
+    } else {
+        None
+    };
+    let allow_credentials = state.db.list_passkey_credential_ids(admin_id).await?;
+    let challenge = password::generate_token();
+    state
+        .passkey_challenges
+        .insert(challenge.clone(), (admin_id, std::time::Instant::now()));
+    Ok(Json(PasskeyLoginStartResponse {
+        challenge,
+        allow_credentials,
+    }))
+}
+
+pub async fn passkey_login_finish(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(req): Json<PasskeyLoginFinishRequest>,
+) -> Result<(CookieJar, Json<LoginResponse>), ApiError> {
+    let ip = client_ip(&headers, peer);
+    if !state.login_limiter.check_and_record(&ip) {
+        return Err(ApiError::TooManyRequests(
+            "too many failed login attempts; try again later".to_owned(),
+        ));
+    }
+
+    let client_data_bytes = decode_b64_flex(&req.client_data_json_b64)?;
+    let auth_data_bytes = decode_b64_flex(&req.authenticator_data_b64)?;
+    let sig_bytes = decode_b64_flex(&req.signature_b64)?;
+
+    let client_data: serde_json::Value = serde_json::from_slice(&client_data_bytes)
+        .map_err(|_| ApiError::BadRequest("invalid clientDataJSON".to_owned()))?;
+    if client_data.get("type").and_then(serde_json::Value::as_str) != Some("webauthn.get") {
+        return Err(ApiError::BadRequest("unexpected WebAuthn ceremony type".to_owned()));
+    }
+    let challenge = client_data
+        .get("challenge")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError::BadRequest("missing challenge in clientDataJSON".to_owned()))?;
+    let Some((_, (_, created_at))) = state.passkey_challenges.remove(challenge) else {
+        return Err(ApiError::Unauthorized("invalid or expired passkey challenge".to_owned()));
+    };
+    if created_at.elapsed() > std::time::Duration::from_secs(300) {
+        return Err(ApiError::Unauthorized("passkey challenge expired".to_owned()));
+    }
+
+    let Some((passkey_id, admin_id, public_key, old_sign_count)) = state
+        .db
+        .get_passkey_by_credential_id(req.credential_id.trim())
+        .await?
+    else {
+        return Err(ApiError::Unauthorized("unknown passkey credential".to_owned()));
+    };
+
+    verify_passkey_signature(&public_key, &auth_data_bytes, &client_data_bytes, &sig_bytes)?;
+
+    let new_sign_count = if auth_data_bytes.len() >= 37 {
+        let counter = u32::from_be_bytes([
+            auth_data_bytes[33],
+            auth_data_bytes[34],
+            auth_data_bytes[35],
+            auth_data_bytes[36],
+        ]);
+        i64::from(counter).max(old_sign_count + 1)
+    } else {
+        old_sign_count + 1
+    };
+    let _ = state
+        .db
+        .update_passkey_sign_count(passkey_id, new_sign_count)
+        .await;
+
+    let Some(admin) = state.db.get_admin_by_id(admin_id).await? else {
+        return Err(ApiError::Unauthorized("admin account not found".to_owned()));
+    };
+    if !admin.is_active {
+        return Err(ApiError::Forbidden("admin account is disabled".to_owned()));
+    }
+
+    state.login_limiter.reset(&ip);
+    let raw_token = password::generate_token();
+    let token_hash = password::sha256_hex(&raw_token);
+    let csrf_token = password::generate_token();
+    let ua = user_agent(&headers);
+    let expires_at = Utc::now() + Duration::hours(SESSION_TTL_HOURS);
+
+    state
+        .db
+        .create_session(admin.id, &token_hash, &csrf_token, &ip, &ua, expires_at)
+        .await?;
+    state.db.touch_admin_login(admin.id).await?;
+    let _ = state
+        .db
+        .insert_audit_log(
+            Some(admin.id),
+            Some(&admin.username),
+            "auth.passkey_login",
+            "admin",
+            Some(&passkey_id.to_string()),
+            &ip,
+            "{}",
+        )
+        .await;
+
+    let jar = jar.add(build_session_cookie(raw_token, state.secure_cookies));
+    Ok((
+        jar,
+        Json(LoginResponse {
+            admin: AdminView::from(&admin),
+            csrf_token,
+            requires_totp: false,
+        }),
+    ))
+}

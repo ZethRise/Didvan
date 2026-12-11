@@ -1,6 +1,6 @@
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useQuery } from "@tanstack/react-query";
-import { ShieldAlert, ShieldCheck, Trash2, UserPlus } from "lucide-react";
+import { Fingerprint, ShieldAlert, ShieldCheck, Trash2, UserPlus } from "lucide-react";
 import { motion } from "motion/react";
 import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
@@ -26,11 +26,17 @@ export function SecurityPage({
     queryKey: ["audit-logs"],
     queryFn: () => api.auditLogs(40),
   });
+  const { data: passkeys, refetch: refetchPasskeys } = useQuery({
+    queryKey: ["passkeys"],
+    queryFn: api.listPasskeys,
+  });
 
   const [newUser, setNewUser] = useState("");
   const [newPass, setNewPass] = useState("");
   const [newRole, setNewRole] = useState<AdminRole>("admin");
   const [formError, setFormError] = useState<string | null>(null);
+  const [passkeyLabel, setPasskeyLabel] = useState("Hardware Security Key");
+  const [registeringPasskey, setRegisteringPasskey] = useState(false);
 
   const [totpDrawerOpen, setTotpDrawerOpen] = useState(false);
   const [totpEnrollment, setTotpEnrollment] = useState<TotpEnrollResponse | null>(null);
@@ -97,6 +103,86 @@ export function SecurityPage({
       void refetchAudit();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to disable 2FA");
+    }
+  };
+
+  const toBase64Url = (buf: ArrayBuffer | Uint8Array): string => {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  };
+
+  const fromBase64Url = (raw: string): Uint8Array => {
+    const b64 = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  };
+
+  const handleRegisterPasskey = async () => {
+    if (typeof window === "undefined" || !window.PublicKeyCredential) {
+      toast.error("WebAuthn Passkeys are not supported in this browser");
+      return;
+    }
+    setRegisteringPasskey(true);
+    try {
+      const start = await api.passkeyRegisterStart();
+      const cred = (await navigator.credentials.create({
+        publicKey: {
+          challenge: fromBase64Url(start.challenge) as BufferSource,
+          rp: { name: "Didvan", id: window.location.hostname },
+          user: {
+            id: new TextEncoder().encode(start.user_id),
+            name: start.username,
+            displayName: start.username,
+          },
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -8 },
+          ],
+          excludeCredentials: start.exclude_credentials.map((id) => ({
+            type: "public-key",
+            id: fromBase64Url(id) as BufferSource,
+          })),
+          authenticatorSelection: {
+            residentKey: "preferred",
+            userVerification: "preferred",
+          },
+          timeout: 60_000,
+        },
+      })) as PublicKeyCredential | null;
+
+      if (!cred) {
+        toast.error("Passkey registration cancelled");
+        return;
+      }
+      const resp = cred.response as AuthenticatorAttestationResponse;
+      const spki = typeof resp.getPublicKey === "function" ? resp.getPublicKey() : null;
+      if (!spki) {
+        toast.error("Browser did not expose SPKI public key for this passkey");
+        return;
+      }
+      await api.passkeyRegisterFinish({
+        label: passkeyLabel.trim() || "Security Key",
+        credential_id: cred.id,
+        client_data_json_b64: toBase64Url(resp.clientDataJSON),
+        public_key_spki_b64: toBase64Url(spki),
+      });
+      toast.success("Passkey registered");
+      setPasskeyLabel("Hardware Security Key");
+      void refetchPasskeys();
+      void refetchAudit();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Passkey registration failed");
+    } finally {
+      setRegisteringPasskey(false);
     }
   };
 
@@ -233,6 +319,61 @@ export function SecurityPage({
               </tbody>
             </table>
           </div>
+        </Card>
+      </motion.div>
+
+      <motion.div variants={STAGGER_ITEM}>
+        <Card className="p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <Fingerprint className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
+              WebAuthn Passkeys
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                value={passkeyLabel}
+                onChange={(e) => setPasskeyLabel(e.target.value)}
+                placeholder="Passkey Label"
+                className="h-8 w-48 text-xs"
+              />
+              <Button size="sm" onClick={handleRegisterPasskey} disabled={registeringPasskey}>
+                {registeringPasskey ? "Waiting..." : "Register Passkey"}
+              </Button>
+            </div>
+          </div>
+          {(passkeys ?? []).length === 0 ? (
+            <div className="text-xs text-[#6E6E6E]">
+              No passkeys registered for this account yet.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {(passkeys ?? []).map((pk) => (
+                <div
+                  key={pk.id}
+                  className="flex items-center justify-between rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-2.5 text-xs"
+                >
+                  <div>
+                    <div className="font-medium text-[#FDFDFD]">{pk.label}</div>
+                    <div className="font-mono text-[#6E6E6E]">
+                      Sign Count {pk.sign_count} · Added{" "}
+                      {new Date(pk.created_at).toLocaleDateString()}
+                    </div>
+                  </div>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    onClick={async () => {
+                      await api.deletePasskey(pk.id);
+                      toast.success("Passkey removed");
+                      void refetchPasskeys();
+                    }}
+                  >
+                    <Trash2 className="h-4 w-4 text-[#F08700]" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
         </Card>
       </motion.div>
 

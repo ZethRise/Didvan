@@ -1,10 +1,11 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use didvan_db::{Database, SecretVault};
 use didvan_zurvan::ZurvanBridge;
+use uuid::Uuid;
 
 use crate::auth::rate_limit::RateLimiter;
 use crate::telemetry::EventBus;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub listen_host: String,
     pub listen_port: u16,
     pub acme_challenges: Arc<DashMap<String, String>>,
+    pub passkey_challenges: Arc<DashMap<String, (Option<Uuid>, Instant)>>,
 }
 
 impl AppState {
@@ -46,6 +48,7 @@ impl AppState {
             listen_host: "0.0.0.0".to_owned(),
             listen_port: 8443,
             acme_challenges: Arc::new(DashMap::new()),
+            passkey_challenges: Arc::new(DashMap::new()),
         }
     }
 

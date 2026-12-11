@@ -1130,3 +1130,60 @@ async fn run_scheduled_backup(
 
     Ok(())
 }
+
+pub fn spawn_tls_renewal_task(events: crate::telemetry::EventBus) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(12 * 3600));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Ok(cert_path) = std::env::var("DIDVAN_TLS_CERT") else {
+                continue;
+            };
+            let cert_path = cert_path.trim().to_owned();
+            if cert_path.is_empty() || !std::path::Path::new(&cert_path).exists() {
+                continue;
+            }
+            let check = tokio::process::Command::new("openssl")
+                .args(["x509", "-checkend", "172800", "-noout", "-in", &cert_path])
+                .output()
+                .await;
+            let needs_renew = match check {
+                Ok(out) => !out.status.success(),
+                Err(_) => false,
+            };
+            if !needs_renew {
+                continue;
+            }
+            let acme_bin = "/root/.acme.sh/acme.sh";
+            if std::path::Path::new(acme_bin).exists() {
+                let res = tokio::process::Command::new(acme_bin)
+                    .args(["--cron", "--home", "/root/.acme.sh"])
+                    .output()
+                    .await;
+                match res {
+                    Ok(out) if out.status.success() => {
+                        events.publish_alert(
+                            AlertSeverity::Info,
+                            "TLS Certificate Renewed",
+                            "Panel TLS certificate was renewed automatically via acme.sh",
+                        );
+                    }
+                    _ => {
+                        events.publish_alert(
+                            AlertSeverity::Warning,
+                            "TLS Certificate Expiring Soon",
+                            "Panel TLS certificate expires within 48 hours and automatic acme.sh renewal failed",
+                        );
+                    }
+                }
+            } else {
+                events.publish_alert(
+                    AlertSeverity::Warning,
+                    "TLS Certificate Expiring Soon",
+                    format!("Panel TLS certificate at '{cert_path}' expires within 48 hours"),
+                );
+            }
+        }
+    });
+}

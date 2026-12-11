@@ -1,11 +1,152 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use didvan_db::Database;
-use didvan_shared::AlertSeverity;
+use didvan_db::{Database, SecretVault};
+use didvan_shared::{AlertSeverity, WsServerEvent};
 use didvan_zurvan::ZurvanBridge;
 use serde_json::Value;
 
 use crate::telemetry::EventBus;
+
+pub fn spawn_notification_dispatcher(
+    db: Database,
+    vault: std::sync::Arc<SecretVault>,
+    events: EventBus,
+) {
+    tokio::spawn(async move {
+        let mut rx = events.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(WsServerEvent::Alert(alert)) => {
+                    let Ok(channels) = db.list_enabled_notification_channels_with_secrets().await
+                    else {
+                        continue;
+                    };
+                    let severity_str = match alert.severity {
+                        AlertSeverity::Info => "info",
+                        AlertSeverity::Warning => "warning",
+                        AlertSeverity::Critical => "critical",
+                    };
+                    let title_lower = alert.title.to_ascii_lowercase();
+                    for (ch_type, cfg_enc, events_json) in channels {
+                        let filters: Vec<String> =
+                            serde_json::from_str(&events_json).unwrap_or_else(|_| vec!["*".to_owned()]);
+                        let matched = filters.iter().any(|f| {
+                            let fl = f.trim().to_ascii_lowercase();
+                            fl == "*" || fl == severity_str || title_lower.contains(&fl)
+                        });
+                        if !matched {
+                            continue;
+                        }
+                        if let Ok(cfg_json) = vault.decrypt(&cfg_enc) {
+                            let title = alert.title.clone();
+                            let message = alert.message.clone();
+                            tokio::spawn(async move {
+                                let _ = dispatch_notification(&ch_type, &cfg_json, &title, &message).await;
+                            });
+                        }
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn extract_conn_user(conn: &Value) -> Option<&str> {
+    conn.get("metadata")
+        .and_then(|m| m.get("user"))
+        .and_then(Value::as_str)
+        .or_else(|| conn.get("user").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_conn_ip(conn: &Value) -> Option<String> {
+    let raw = conn
+        .get("metadata")
+        .and_then(|m| m.get("sourceIP").or_else(|| m.get("source_ip")))
+        .and_then(Value::as_str)
+        .or_else(|| conn.get("source_ip").and_then(Value::as_str))
+        .or_else(|| conn.get("source").and_then(Value::as_str))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_conn_id(conn: &Value) -> Option<u64> {
+    conn.get("id")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+}
+
+async fn enforce_ip_limits(db: &Database, zurvan: &ZurvanBridge, events: &EventBus) {
+    let Ok(envelope) = zurvan.api.list_connections().await else {
+        return;
+    };
+    if envelope.connections.is_empty() {
+        return;
+    }
+    let Ok(users) = db.list_users().await else {
+        return;
+    };
+    let limits: HashMap<String, usize> = users
+        .into_iter()
+        .filter(|u| u.ip_limit > 0)
+        .filter_map(|u| usize::try_from(u.ip_limit).ok().map(|lim| (u.username, lim)))
+        .collect();
+    if limits.is_empty() {
+        return;
+    }
+
+    let mut seen_ips: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut excess_sessions: HashMap<String, Vec<u64>> = HashMap::new();
+
+    for conn in &envelope.connections {
+        let Some(username) = extract_conn_user(conn) else {
+            continue;
+        };
+        let Some(&limit) = limits.get(username) else {
+            continue;
+        };
+        let Some(ip) = extract_conn_ip(conn) else {
+            continue;
+        };
+        let entry = seen_ips.entry(username.to_owned()).or_default();
+        if entry.contains(&ip) {
+            continue;
+        }
+        if entry.len() < limit {
+            entry.insert(ip);
+        } else if let Some(sid) = extract_conn_id(conn) {
+            excess_sessions.entry(username.to_owned()).or_default().push(sid);
+        }
+    }
+
+    for (username, session_ids) in excess_sessions {
+        let limit = limits.get(&username).copied().unwrap_or(0);
+        let mut killed = 0usize;
+        for sid in session_ids {
+            if zurvan.api.kill_session(sid).await.is_ok() {
+                killed += 1;
+            }
+        }
+        if killed > 0 {
+            events.publish_alert(
+                AlertSeverity::Warning,
+                "IP Limit Exceeded",
+                format!(
+                    "Terminated {killed} excess session(s) for user '{username}' (concurrent IP limit: {limit})"
+                ),
+            );
+        }
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 pub fn spawn_accounting_task(db: Database, zurvan: ZurvanBridge, events: EventBus) {
@@ -116,8 +257,83 @@ pub fn spawn_accounting_task(db: Database, zurvan: ZurvanBridge, events: EventBu
                     );
                 }
             }
+
+            enforce_ip_limits(&db, &zurvan, &events).await;
+
+            if let Ok(purged) = db.purge_expired_firewall_bans().await
+                && purged > 0
+            {
+                let _ = reapply_nftables_silent(&db).await;
+                events.publish_alert(
+                    AlertSeverity::Info,
+                    "Firewall Bans Expired",
+                    format!("Purged {purged} expired IP ban(s) and refreshed firewall rules"),
+                );
+            }
+
+            if let Ok(offline_nodes) = db.mark_stale_nodes_offline(60).await {
+                for node_name in offline_nodes {
+                    events.publish_alert(
+                        AlertSeverity::Warning,
+                        "Node Offline",
+                        format!("Edge node '{node_name}' missed heartbeats for >60s and was marked offline"),
+                    );
+                }
+            }
         }
     });
+}
+
+async fn reapply_nftables_silent(db: &Database) -> Result<(), ()> {
+    use std::fmt::Write;
+    let inbounds = db.list_inbounds().await.map_err(|_| ())?;
+    let bans = db.list_firewall_bans().await.map_err(|_| ())?;
+    let mut script = String::from(
+        "table inet didvan_guard {\n  chain input {\n    type filter hook input priority 0; policy accept;\n",
+    );
+    for ban in &bans {
+        let family = if ban.ip_address.contains(':') { "ip6" } else { "ip" };
+        let _ = writeln!(script, "    {family} saddr {} drop", ban.ip_address.trim());
+    }
+    for ib in inbounds.iter().filter(|i| i.is_enabled) {
+        let l4 = if matches!(
+            ib.protocol.as_str(),
+            "hysteria2"
+                | "tuic"
+                | "tuic_v5"
+                | "wire-guard"
+                | "wireguard"
+                | "amneziawg"
+                | "dns-tunnel"
+                | "dnstt"
+                | "vaydns"
+                | "noizdns"
+                | "slipstream"
+                | "masterdns"
+                | "iodine"
+        ) {
+            "udp"
+        } else {
+            "tcp"
+        };
+        let _ = writeln!(script, "    {l4} dport {} accept", ib.port);
+    }
+    script.push_str("  }\n}\n");
+
+    let mut child = tokio::process::Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(script.as_bytes()).await;
+    }
+    let _ = child.wait().await;
+    Ok(())
 }
 
 fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, String> {

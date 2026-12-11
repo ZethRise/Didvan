@@ -42,7 +42,12 @@ export const ALL_PROTOCOLS = [
   { id: "shadow-tls", label: "ShadowTLS v3" },
   { id: "hysteria1", label: "Hysteria 1" },
   { id: "mieru", label: "Mieru" },
-  { id: "dns-tunnel", label: "DNS Tunnel" },
+  { id: "dnstt", label: "DNSTT (DNS Tunnel)" },
+  { id: "vaydns", label: "VayDNS (DNS Tunnel)" },
+  { id: "noizdns", label: "NoizDNS (DNS Tunnel)" },
+  { id: "slipstream", label: "SlipStream (QUIC DNS)" },
+  { id: "masterdns", label: "MasterDNS (DNS Tunnel)" },
+  { id: "iodine", label: "Iodine (DNS Tunnel)" },
   { id: "mixed", label: "Mixed Proxy" },
   { id: "socks", label: "SOCKS5" },
   { id: "http", label: "HTTP Proxy" },
@@ -99,6 +104,44 @@ const VLESS_ENCRYPTION_PRESETS = [
   { value: "native", label: "ML-KEM-768 + X25519 (Native 0-RTT)" },
   { value: "xorpub", label: "ML-KEM-768 + X25519 (XORPub 0-RTT)" },
   { value: "custom", label: "Custom Specification" },
+];
+
+const DNS_TUNNEL_IDS = new Set([
+  "dns-tunnel",
+  "dnstt",
+  "vaydns",
+  "noizdns",
+  "slipstream",
+  "masterdns",
+  "iodine",
+]);
+
+function isDnsTunnelProtocol(proto: string): boolean {
+  return DNS_TUNNEL_IDS.has(proto);
+}
+
+const DNS_RECORD_TYPES = [
+  { value: "TXT", label: "TXT" },
+  { value: "NULL", label: "NULL" },
+  { value: "A", label: "A" },
+  { value: "AAAA", label: "AAAA" },
+  { value: "CNAME", label: "CNAME" },
+  { value: "MX", label: "MX" },
+  { value: "SRV", label: "SRV" },
+];
+
+const DNS_SCHEDULES = [
+  { value: "round-robin", label: "Round Robin" },
+  { value: "random", label: "Random" },
+  { value: "latency", label: "Lowest Latency" },
+];
+
+const DNS_ENCRYPTIONS = [
+  { value: "aes-128-gcm", label: "AES-128-GCM" },
+  { value: "aes-256-gcm", label: "AES-256-GCM" },
+  { value: "chacha20-poly1305", label: "ChaCha20-Poly1305" },
+  { value: "xor", label: "XOR" },
+  { value: "none", label: "None" },
 ];
 
 const DNS_PROTOCOLS = [
@@ -218,6 +261,7 @@ function supportsSecurity(proto: string): boolean {
     proto === "hysteria1" ||
     proto === "tuic" ||
     proto === "any-tls" ||
+    proto === "slipstream" ||
     proto === "naive" ||
     proto === "dns-tunnel"
   );
@@ -318,8 +362,18 @@ export function InboundEditorModal({
   const [wgMtu, setWgMtu] = useState("1280");
   const [dnsProto, setDnsProto] = useState("dnstt");
   const [dnsDomain, setDnsDomain] = useState("");
+  const [dnsResolvers, setDnsResolvers] = useState("8.8.8.8:53, 1.1.1.1:53");
+  const [dnsSchedule, setDnsSchedule] = useState("round-robin");
+  const [dnsRecordType, setDnsRecordType] = useState("TXT");
   const [dnsPrivateKey, setDnsPrivateKey] = useState("");
   const [dnsPublicKey, setDnsPublicKey] = useState("");
+  const [dnsClientIdSize, setDnsClientIdSize] = useState("");
+  const [dnsMaxQnameLen, setDnsMaxQnameLen] = useState("");
+  const [dnsDnsttCompat, setDnsDnsttCompat] = useState(false);
+  const [dnsMkey, setDnsMkey] = useState("");
+  const [dnsEncryption, setDnsEncryption] = useState("aes-128-gcm");
+  const [dnsAlpn, setDnsAlpn] = useState("picoquic_sample");
+  const [dnsSni, setDnsSni] = useState("");
   const [shadowTlsHandshake, setShadowTlsHandshake] = useState("www.cloudflare.com");
   const [shadowTlsPort, setShadowTlsPort] = useState("443");
   const [shadowTlsDetour, setShadowTlsDetour] = useState("");
@@ -408,8 +462,18 @@ export function InboundEditorModal({
       setWgMtu("1280");
       setDnsProto("dnstt");
       setDnsDomain("");
+      setDnsResolvers("8.8.8.8:53, 1.1.1.1:53");
+      setDnsSchedule("round-robin");
+      setDnsRecordType("TXT");
       setDnsPrivateKey("");
       setDnsPublicKey("");
+      setDnsClientIdSize("");
+      setDnsMaxQnameLen("");
+      setDnsDnsttCompat(false);
+      setDnsMkey("");
+      setDnsEncryption("aes-128-gcm");
+      setDnsAlpn("picoquic_sample");
+      setDnsSni("");
       setShadowTlsHandshake("www.cloudflare.com");
       setShadowTlsPort("443");
       setShadowTlsDetour("");
@@ -513,10 +577,32 @@ export function InboundEditorModal({
     setWgPrivateKey(typeof settings.private_key === "string" ? settings.private_key : "");
     setWgPublicKey(typeof settings.public_key === "string" ? settings.public_key : "");
     setWgMtu(settings.mtu ? String(settings.mtu) : "1280");
-    setDnsProto(typeof settings.dns_protocol === "string" ? settings.dns_protocol : "dnstt");
+    const resolvedDnsProto =
+      editing.protocol !== "dns-tunnel" && isDnsTunnelProtocol(editing.protocol)
+        ? editing.protocol
+        : typeof settings.dns_protocol === "string"
+          ? settings.dns_protocol
+          : "dnstt";
+    setDnsProto(resolvedDnsProto);
     setDnsDomain(typeof settings.domain === "string" ? settings.domain : "");
+    setDnsResolvers(
+      Array.isArray(settings.resolvers)
+        ? settings.resolvers.join(", ")
+        : typeof settings.resolvers === "string"
+          ? settings.resolvers
+          : "8.8.8.8:53, 1.1.1.1:53",
+    );
+    setDnsSchedule(typeof settings.schedule === "string" ? settings.schedule : "round-robin");
+    setDnsRecordType(typeof settings.record_type === "string" ? settings.record_type : "TXT");
     setDnsPrivateKey(typeof settings.private_key === "string" ? settings.private_key : "");
     setDnsPublicKey(typeof settings.public_key === "string" ? settings.public_key : "");
+    setDnsClientIdSize(settings.clientid_size ? String(settings.clientid_size) : "");
+    setDnsMaxQnameLen(settings.max_qname_len ? String(settings.max_qname_len) : "");
+    setDnsDnsttCompat(Boolean(settings.dnstt_compat));
+    setDnsMkey(typeof settings.mkey === "string" ? settings.mkey : "");
+    setDnsEncryption(typeof settings.encryption === "string" ? settings.encryption : "aes-128-gcm");
+    setDnsAlpn(typeof settings.alpn === "string" ? settings.alpn : "picoquic_sample");
+    setDnsSni(typeof settings.sni === "string" ? settings.sni : "");
     setShadowTlsHandshake(
       typeof settings.handshake_server === "string"
         ? settings.handshake_server
@@ -647,11 +733,30 @@ export function InboundEditorModal({
       if (wgPrivateKey.trim()) settings.private_key = wgPrivateKey.trim();
       if (wgPublicKey.trim()) settings.public_key = wgPublicKey.trim();
       settings.mtu = Number(wgMtu) || 1280;
-    } else if (protocol === "dns-tunnel") {
-      settings.dns_protocol = dnsProto;
+    } else if (isDnsTunnelProtocol(protocol)) {
+      const effectiveDnsProto = protocol === "dns-tunnel" ? dnsProto : protocol;
+      settings.dns_protocol = effectiveDnsProto;
       settings.domain = dnsDomain.trim() || "t.example.com";
+      const resolverList = dnsResolvers
+        .split(",")
+        .map((r) => r.trim())
+        .filter(Boolean);
+      if (resolverList.length > 0) settings.resolvers = resolverList;
+      if (dnsSchedule.trim()) settings.schedule = dnsSchedule.trim();
+      if (dnsRecordType.trim()) settings.record_type = dnsRecordType.trim();
       if (dnsPrivateKey.trim()) settings.private_key = dnsPrivateKey.trim();
       if (dnsPublicKey.trim()) settings.public_key = dnsPublicKey.trim();
+      if (Number(dnsClientIdSize) > 0) settings.clientid_size = Number(dnsClientIdSize);
+      if (Number(dnsMaxQnameLen) > 0) settings.max_qname_len = Number(dnsMaxQnameLen);
+      if (dnsDnsttCompat) settings.dnstt_compat = true;
+      if (dnsMkey.trim()) settings.mkey = dnsMkey.trim();
+      if (effectiveDnsProto === "masterdns" || effectiveDnsProto === "iodine") {
+        settings.encryption = dnsEncryption;
+      }
+      if (effectiveDnsProto === "slipstream") {
+        if (dnsAlpn.trim()) settings.alpn = dnsAlpn.trim();
+        if (dnsSni.trim()) settings.sni = dnsSni.trim();
+      }
     } else if (protocol === "shadow-tls") {
       settings.version = 3;
       settings.handshake_server = shadowTlsHandshake.trim() || "www.cloudflare.com";
@@ -1713,49 +1818,202 @@ export function InboundEditorModal({
                           </>
                         )}
 
-                        {protocol === "dns-tunnel" && (
-                          <>
-                            <FormRow label="Tunnel Protocol">
-                              <AppSelect
-                                value={dnsProto}
-                                onValueChange={setDnsProto}
-                                options={DNS_PROTOCOLS}
-                              />
-                            </FormRow>
-                            <FormRow label="Tunnel Domain">
-                              <Input
-                                value={dnsDomain}
-                                onChange={(e) => setDnsDomain(e.target.value)}
-                                placeholder="t.example.com"
-                                className="font-mono"
-                              />
-                            </FormRow>
-                            <FormRow label="Noise Private Key">
-                              <Input
-                                value={dnsPrivateKey}
-                                onChange={(e) => setDnsPrivateKey(e.target.value)}
-                                className="font-mono text-xs"
-                              />
-                            </FormRow>
-                            <FormRow label="Noise Public Key">
-                              <Input
-                                value={dnsPublicKey}
-                                onChange={(e) => setDnsPublicKey(e.target.value)}
-                                className="font-mono text-xs"
-                              />
-                            </FormRow>
-                            <FormRow label="Generate Keys">
-                              <Button
-                                type="button"
-                                onClick={() => void handleGenerateDnsKeys()}
-                                disabled={keygenBusy}
+                        {isDnsTunnelProtocol(protocol) && (() => {
+                          const activeDns = protocol === "dns-tunnel" ? dnsProto : protocol;
+                          const appendResolver = (val: string) => {
+                            const existing = dnsResolvers
+                              .split(",")
+                              .map((r) => r.trim())
+                              .filter(Boolean);
+                            if (!existing.includes(val)) {
+                              setDnsResolvers([...existing, val].join(", "));
+                            }
+                          };
+                          return (
+                            <>
+                              {protocol === "dns-tunnel" && (
+                                <FormRow label="Tunnel Protocol">
+                                  <AppSelect
+                                    value={dnsProto}
+                                    onValueChange={setDnsProto}
+                                    options={DNS_PROTOCOLS}
+                                  />
+                                </FormRow>
+                              )}
+                              <FormRow
+                                label="Tunnel Domain"
+                                hint="Delegated NS domain pointing to this server (e.g. t.example.com)."
                               >
-                                <KeyRound className="h-3.5 w-3.5" />
-                                Generate Noise Keys
-                              </Button>
-                            </FormRow>
-                          </>
-                        )}
+                                <Input
+                                  value={dnsDomain}
+                                  onChange={(e) => setDnsDomain(e.target.value)}
+                                  placeholder="t.example.com"
+                                  className="font-mono"
+                                />
+                              </FormRow>
+                              <FormRow
+                                label="DNS Resolvers"
+                                hint="Comma-separated UDP, DoH (https://...), or DoT (tls://...) resolvers embedded in client configs."
+                              >
+                                <div className="space-y-2">
+                                  <Input
+                                    value={dnsResolvers}
+                                    onChange={(e) => setDnsResolvers(e.target.value)}
+                                    placeholder="8.8.8.8:53, 1.1.1.1:53"
+                                    className="font-mono text-xs"
+                                  />
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {[
+                                      "8.8.8.8:53",
+                                      "1.1.1.1:53",
+                                      "9.9.9.9:53",
+                                      "https://dns.google/dns-query",
+                                      "tls://1.1.1.1:853",
+                                    ].map((preset) => (
+                                      <button
+                                        key={preset}
+                                        type="button"
+                                        onClick={() => appendResolver(preset)}
+                                        className="rounded-md bg-[#242424] px-2 py-1 font-mono text-[11px] text-[#FDFDFD]/80 hover:bg-[#007BB5] hover:text-[#FDFDFD] transition-[background-color,color] duration-150 cursor-pointer"
+                                      >
+                                        + {preset}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </FormRow>
+                              <FormRow label="Resolver Schedule">
+                                <AppSelect
+                                  value={dnsSchedule}
+                                  onValueChange={setDnsSchedule}
+                                  options={DNS_SCHEDULES}
+                                />
+                              </FormRow>
+                              <FormRow label="DNS Record Type">
+                                <AppSelect
+                                  value={dnsRecordType}
+                                  onValueChange={setDnsRecordType}
+                                  options={DNS_RECORD_TYPES}
+                                />
+                              </FormRow>
+                              {(activeDns === "dnstt" ||
+                                activeDns === "vaydns" ||
+                                activeDns === "noizdns") && (
+                                <>
+                                  <FormRow label="Noise Private Key">
+                                    <Input
+                                      value={dnsPrivateKey}
+                                      onChange={(e) => setDnsPrivateKey(e.target.value)}
+                                      className="font-mono text-xs"
+                                    />
+                                  </FormRow>
+                                  <FormRow label="Noise Public Key">
+                                    <Input
+                                      value={dnsPublicKey}
+                                      onChange={(e) => setDnsPublicKey(e.target.value)}
+                                      className="font-mono text-xs"
+                                    />
+                                  </FormRow>
+                                  <FormRow label="Generate Keys">
+                                    <Button
+                                      type="button"
+                                      onClick={() => void handleGenerateDnsKeys()}
+                                      disabled={keygenBusy}
+                                    >
+                                      <KeyRound className="h-3.5 w-3.5" />
+                                      Generate Noise Keys
+                                    </Button>
+                                  </FormRow>
+                                </>
+                              )}
+                              {(activeDns === "vaydns" || activeDns === "noizdns") && (
+                                <>
+                                  <FormRow label="Client ID Size">
+                                    <Input
+                                      type="number"
+                                      value={dnsClientIdSize}
+                                      onChange={(e) => setDnsClientIdSize(e.target.value)}
+                                      placeholder="8"
+                                      className="w-36 font-mono"
+                                    />
+                                  </FormRow>
+                                  <FormRow label="Max QName Length">
+                                    <Input
+                                      type="number"
+                                      value={dnsMaxQnameLen}
+                                      onChange={(e) => setDnsMaxQnameLen(e.target.value)}
+                                      placeholder="250"
+                                      className="w-36 font-mono"
+                                    />
+                                  </FormRow>
+                                  <FormRow label="DNSTT Compatibility">
+                                    <Switch
+                                      checked={dnsDnsttCompat}
+                                      onCheckedChange={setDnsDnsttCompat}
+                                    />
+                                  </FormRow>
+                                </>
+                              )}
+                              {(activeDns === "masterdns" || activeDns === "iodine") && (
+                                <>
+                                  <FormRow label="Master Key (mkey)">
+                                    <div className="flex items-center gap-2">
+                                      <Input
+                                        value={dnsMkey}
+                                        onChange={(e) => setDnsMkey(e.target.value)}
+                                        placeholder="Pre-shared tunnel master key"
+                                        className="font-mono text-xs"
+                                      />
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="secondary"
+                                        onClick={() => {
+                                          const bytes = new Uint8Array(16);
+                                          crypto.getRandomValues(bytes);
+                                          setDnsMkey(
+                                            Array.from(bytes)
+                                              .map((b) => b.toString(16).padStart(2, "0"))
+                                              .join(""),
+                                          );
+                                        }}
+                                      >
+                                        Generate
+                                      </Button>
+                                    </div>
+                                  </FormRow>
+                                  <FormRow label="Encryption Cipher">
+                                    <AppSelect
+                                      value={dnsEncryption}
+                                      onValueChange={setDnsEncryption}
+                                      options={DNS_ENCRYPTIONS}
+                                    />
+                                  </FormRow>
+                                </>
+                              )}
+                              {activeDns === "slipstream" && (
+                                <>
+                                  <FormRow label="QUIC ALPN">
+                                    <Input
+                                      value={dnsAlpn}
+                                      onChange={(e) => setDnsAlpn(e.target.value)}
+                                      placeholder="picoquic_sample"
+                                      className="font-mono text-xs"
+                                    />
+                                  </FormRow>
+                                  <FormRow label="TLS SNI">
+                                    <Input
+                                      value={dnsSni}
+                                      onChange={(e) => setDnsSni(e.target.value)}
+                                      placeholder="Optional QUIC SNI"
+                                      className="font-mono text-xs"
+                                    />
+                                  </FormRow>
+                                </>
+                              )}
+                            </>
+                          );
+                        })()}
 
                         {protocol === "shadow-tls" && (
                           <>

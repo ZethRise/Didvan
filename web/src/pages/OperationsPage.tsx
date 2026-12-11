@@ -1,14 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
-import { Bell, Flame, Layers, Send, ShieldBan, Trash2, Waypoints } from "lucide-react";
+import { Bell, Flame, Layers, Send, ShieldBan, Trash2, Users, Waypoints } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
-import { opsApi, type RouteTraceResponse } from "@/lib/api";
+import { api, opsApi, type RouteTraceResponse } from "@/lib/api";
 import { EASE_OUT, SPRING_RAIL, STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
+import { formatLabel } from "@/lib/utils";
 
-type OpsTab = "presets" | "notifications" | "firewall";
+type OpsTab = "presets" | "resellers" | "notifications" | "firewall";
 
 export function OperationsPage() {
   const [tab, setTab] = useState<OpsTab>("presets");
@@ -30,6 +31,18 @@ export function OperationsPage() {
     queryKey: ["nft-preview"],
     queryFn: opsApi.nftablesPreview,
   });
+  const { data: admins } = useQuery({
+    queryKey: ["admins"],
+    queryFn: api.listAdmins,
+  });
+  const { data: resellerQuotas, refetch: refetchQuotas } = useQuery({
+    queryKey: ["reseller-quotas"],
+    queryFn: opsApi.listResellerQuotas,
+  });
+  const [selectedResellerId, setSelectedResellerId] = useState("");
+  const [quotaMaxUsers, setQuotaMaxUsers] = useState("100");
+  const [quotaMaxTrafficGb, setQuotaMaxTrafficGb] = useState("1000");
+  const [quotaCredit, setQuotaCredit] = useState("0");
 
   const [presetName, setPresetName] = useState("Pro 100GB / 30d");
   const [presetGb, setPresetGb] = useState("100");
@@ -38,6 +51,7 @@ export function OperationsPage() {
   const [chName, setChName] = useState("Ops Webhook");
   const [chType, setChType] = useState("discord");
   const [chTarget, setChTarget] = useState("");
+  const [chSecondary, setChSecondary] = useState("");
 
   const [banIp, setBanIp] = useState("");
   const [banReason, setBanReason] = useState("Active TLS probe / brute force");
@@ -66,7 +80,16 @@ export function OperationsPage() {
   const handleCreateChannel = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const cfg = chType === "discord" ? { webhook_url: chTarget } : { url: chTarget };
+    let cfg: Record<string, string>;
+    if (chType === "discord" || chType === "slack") {
+      cfg = { webhook_url: chTarget.trim() };
+    } else if (chType === "telegram") {
+      cfg = { bot_token: chTarget.trim(), chat_id: chSecondary.trim() };
+    } else if (chType === "smtp") {
+      cfg = { relay_url: chTarget.trim(), to: chSecondary.trim() || "admin@localhost" };
+    } else {
+      cfg = { url: chTarget.trim() };
+    }
     try {
       await opsApi.createNotification({
         name: chName,
@@ -74,6 +97,8 @@ export function OperationsPage() {
         config_json: JSON.stringify(cfg),
         events_json: '["*"]',
       });
+      setChTarget("");
+      setChSecondary("");
       toast.success("Notification channel encrypted and saved");
       void refetchChannels();
     } catch (err) {
@@ -124,6 +149,7 @@ export function OperationsPage() {
         {(
           [
             { key: "presets", label: "Plan Presets", icon: Layers },
+            { key: "resellers", label: "Reseller Quotas", icon: Users },
             { key: "notifications", label: "Notifications", icon: Bell },
             { key: "firewall", label: "Firewall & Route Trace", icon: Flame },
           ] as const
@@ -210,6 +236,111 @@ export function OperationsPage() {
           </motion.div>
         )}
 
+        {tab === "resellers" && (
+          <motion.div
+            key="resellers"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.18, ease: EASE_OUT }}
+            className="grid grid-cols-1 lg:grid-cols-12 gap-4"
+          >
+            <Card className="lg:col-span-5 p-5 space-y-3">
+              <div className="text-sm font-medium">Assign Reseller Quota</div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setErrorMsg(null);
+                  const resellers = (admins ?? []).filter((a) => a.role === "reseller");
+                  const targetId = selectedResellerId || resellers[0]?.id;
+                  if (!targetId) {
+                    setErrorMsg("Create a Reseller admin account in Security first");
+                    return;
+                  }
+                  try {
+                    await opsApi.upsertResellerQuota({
+                      admin_id: targetId,
+                      max_users: Number(quotaMaxUsers) || 0,
+                      max_traffic_gb: Number(quotaMaxTrafficGb) || 0,
+                      credit_balance: Number(quotaCredit) || 0,
+                    });
+                    toast.success("Reseller quota updated");
+                    void refetchQuotas();
+                  } catch (err) {
+                    setErrorMsg(err instanceof Error ? err.message : "Failed to save quota");
+                  }
+                }}
+                className="space-y-3"
+              >
+                <AppSelect
+                  value={
+                    selectedResellerId ||
+                    (admins ?? []).find((a) => a.role === "reseller")?.id ||
+                    ""
+                  }
+                  onValueChange={setSelectedResellerId}
+                  placeholder="Select Reseller Account"
+                  options={(admins ?? [])
+                    .filter((a) => a.role === "reseller")
+                    .map((a) => ({ value: a.id, label: a.username }))}
+                />
+                <div className="grid grid-cols-3 gap-2">
+                  <Input
+                    value={quotaMaxUsers}
+                    onChange={(e) => setQuotaMaxUsers(e.target.value)}
+                    placeholder="Max Users"
+                    className="font-mono text-xs"
+                  />
+                  <Input
+                    value={quotaMaxTrafficGb}
+                    onChange={(e) => setQuotaMaxTrafficGb(e.target.value)}
+                    placeholder="Max GB"
+                    className="font-mono text-xs"
+                  />
+                  <Input
+                    value={quotaCredit}
+                    onChange={(e) => setQuotaCredit(e.target.value)}
+                    placeholder="Credit"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <Button type="submit" size="sm">
+                  Save Reseller Quota
+                </Button>
+              </form>
+            </Card>
+            <Card className="lg:col-span-7 p-5 space-y-2.5">
+              <div className="text-sm font-medium">Active Reseller Quotas</div>
+              {(resellerQuotas ?? []).length === 0 ? (
+                <div className="text-xs text-[#6E6E6E]">
+                  No reseller quotas configured yet.
+                </div>
+              ) : (
+                (resellerQuotas ?? []).map((q) => {
+                  const adm = (admins ?? []).find((a) => a.id === q.admin_id);
+                  return (
+                    <div
+                      key={q.admin_id}
+                      className="flex items-center justify-between rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3 text-xs"
+                    >
+                      <div>
+                        <div className="font-semibold text-[#FDFDFD]">
+                          {adm?.username ?? q.admin_id}
+                        </div>
+                        <div className="font-mono text-[#6E6E6E]">
+                          Max {q.max_users} Users · {q.max_traffic_gb} GB Cap · Credit{" "}
+                          {q.credit_balance}
+                        </div>
+                      </div>
+                      <Badge tone="blue">Reseller</Badge>
+                    </div>
+                  );
+                })
+              )}
+            </Card>
+          </motion.div>
+        )}
+
         {tab === "notifications" && (
           <motion.div
             key="notifications"
@@ -225,9 +356,16 @@ export function OperationsPage() {
                 <Input required value={chName} onChange={(e) => setChName(e.target.value)} />
                 <AppSelect
                   value={chType}
-                  onValueChange={setChType}
+                  onValueChange={(v) => {
+                    setChType(v);
+                    setChTarget("");
+                    setChSecondary("");
+                  }}
                   options={[
                     { value: "discord", label: "Discord Webhook" },
+                    { value: "telegram", label: "Telegram Bot" },
+                    { value: "slack", label: "Slack Webhook" },
+                    { value: "smtp", label: "Email Relay" },
                     { value: "webhook", label: "Generic JSON Webhook" },
                   ]}
                 />
@@ -235,9 +373,26 @@ export function OperationsPage() {
                   required
                   value={chTarget}
                   onChange={(e) => setChTarget(e.target.value)}
-                  placeholder="Webhook URL"
+                  placeholder={
+                    chType === "telegram"
+                      ? "Telegram Bot Token (123456:ABC...)"
+                      : chType === "smtp"
+                        ? "Email Relay HTTP Endpoint URL"
+                        : "Webhook URL"
+                  }
                   className="font-mono text-xs"
                 />
+                {(chType === "telegram" || chType === "smtp") && (
+                  <Input
+                    required
+                    value={chSecondary}
+                    onChange={(e) => setChSecondary(e.target.value)}
+                    placeholder={
+                      chType === "telegram" ? "Chat ID (e.g. -1001234567890)" : "Recipient Email"
+                    }
+                    className="font-mono text-xs"
+                  />
+                )}
                 <Button type="submit" size="sm">
                   Save Channel
                 </Button>
@@ -253,9 +408,7 @@ export function OperationsPage() {
                 >
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-[#FDFDFD]">{c.name}</span>
-                    <Badge tone="blue" className="font-mono">
-                      {c.channel_type}
-                    </Badge>
+                    <Badge tone="blue">{formatLabel(c.channel_type)}</Badge>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Button

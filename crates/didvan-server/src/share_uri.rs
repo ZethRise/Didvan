@@ -83,7 +83,15 @@ pub fn build_single_share_uri(
         "tuic" => build_tuic_uri(host, ib.port, sub, &settings, &tls, &encoded_label),
         "any-tls" => build_anytls_uri(host, ib.port, sub, &tls, &encoded_label),
         "naive" => build_naive_uri(host, ib.port, sub, &encoded_label),
-        "dns-tunnel" => build_dnst_uri(host, ib.port, sub, &settings, &encoded_label),
+        "dns-tunnel" => build_dnst_uri(
+            &ib.protocol,
+            host,
+            ib.port,
+            sub,
+            &settings,
+            &tls,
+            &encoded_label,
+        ),
         "socks" => {
             let auth = STANDARD.encode(format!("{}:{}", sub.username, sub.sub_token));
             format!("socks://{auth}@{host}:{}#{encoded_label}", ib.port)
@@ -236,7 +244,8 @@ fn push_transport_params(params: &mut Vec<String>, tr: &Value, net: &str) {
         }
         "grpc" => {
             params.push("type=grpc".to_owned());
-            let svc = json_str(tr, "service_name").unwrap_or("grpc");
+            let raw_svc = json_str(tr, "service_name").unwrap_or("grpc").trim_start_matches('/');
+            let svc = if raw_svc.is_empty() { "grpc" } else { raw_svc };
             params.push(format!("serviceName={}", url_encode(svc)));
             if let Some(auth) = json_str(tr, "authority") {
                 params.push(format!("authority={}", url_encode(auth)));
@@ -268,7 +277,22 @@ fn push_transport_params(params: &mut Vec<String>, tr: &Value, net: &str) {
     }
 }
 
+fn derive_x25519_public_b64url(private_key_b64: &str) -> Option<String> {
+    let trimmed = private_key_b64.trim();
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
+        .ok()?;
+    let bytes: [u8; 32] = decoded.try_into().ok()?;
+    let secret = x25519_dalek::StaticSecret::from(bytes);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes()))
+}
+
 fn push_security_params(params: &mut Vec<String>, tls: &Value, host: &str, security: &str) {
+    let is_grpc = params.iter().any(|p| p == "type=grpc");
     params.push(format!("security={security}"));
     let fp = json_str(tls, "fingerprint").unwrap_or("chrome");
     let sni = first_sni(tls, host);
@@ -276,12 +300,13 @@ fn push_security_params(params: &mut Vec<String>, tls: &Value, host: &str, secur
         "reality" => {
             params.push(format!("sni={}", url_encode(&sni)));
             params.push(format!("fp={}", url_encode(fp)));
-            if let Some(pbk) = json_str(tls, "public_key") {
+            let derived_pbk = json_str(tls, "private_key").and_then(derive_x25519_public_b64url);
+            if let Some(pbk) = derived_pbk.as_deref().or_else(|| json_str(tls, "public_key")) {
                 params.push(format!("pbk={}", url_encode(pbk)));
             }
             let sids = parse_csv_or_array(tls, "short_ids", "short_id");
             if let Some(sid) = sids.first() {
-                params.push(format!("sid={}", url_encode(sid)));
+                params.push(format!("sid={}", url_encode(&sid.trim().to_ascii_lowercase())));
             }
             if let Some(spx) = json_str(tls, "spider_x") {
                 params.push(format!("spx={}", url_encode(spx)));
@@ -290,7 +315,10 @@ fn push_security_params(params: &mut Vec<String>, tls: &Value, host: &str, secur
         "tls" => {
             params.push(format!("sni={}", url_encode(&sni)));
             params.push(format!("fp={}", url_encode(fp)));
-            let alpn = parse_csv_or_array(tls, "alpn", "alpn");
+            let mut alpn = parse_csv_or_array(tls, "alpn", "alpn");
+            if is_grpc && !alpn.iter().any(|a| a.eq_ignore_ascii_case("h2")) {
+                alpn.insert(0, "h2".to_owned());
+            }
             if !alpn.is_empty() {
                 params.push(format!("alpn={}", url_encode(&alpn.join(","))));
             }
@@ -577,28 +605,71 @@ fn build_naive_uri(
 }
 
 fn build_dnst_uri(
+    raw_protocol: &str,
     host: &str,
     port: u16,
     sub: &SubscriptionProfile,
     settings: &Value,
+    tls: &Value,
     encoded_label: &str,
 ) -> String {
-    let sub_proto = json_str(settings, "dns_protocol")
-        .or_else(|| json_str(settings, "protocol"))
-        .unwrap_or("dnstt");
+    let lower_proto = raw_protocol.trim().to_ascii_lowercase();
+    let sub_proto = if matches!(
+        lower_proto.as_str(),
+        "dnstt" | "vaydns" | "noizdns" | "slipstream" | "masterdns" | "iodine"
+    ) {
+        lower_proto.as_str()
+    } else {
+        json_str(settings, "dns_protocol")
+            .or_else(|| json_str(settings, "protocol"))
+            .unwrap_or("dnstt")
+    };
     let domain = json_str(settings, "domain").unwrap_or(host);
-    let mut params = vec![
-        format!("proto={}", url_encode(sub_proto)),
-        format!("resolver={}:{}", url_encode(host), port),
-        format!("auth={}", url_encode(&sub.sub_token)),
-    ];
+    let mut params = vec![format!("token={}", url_encode(&sub.sub_token))];
     if let Some(pk) = json_str(settings, "public_key") {
         params.push(format!("pubkey={}", url_encode(pk)));
     }
-    if let Some(enc) = json_str(settings, "encryption") {
-        params.push(format!("enc={}", url_encode(enc)));
+    let resolvers = parse_csv_or_array(settings, "resolvers", "resolver");
+    if resolvers.is_empty() {
+        params.push(format!("resolvers={}:{}", url_encode(host), port));
+    } else {
+        params.push(format!("resolvers={}", url_encode(&resolvers.join(","))));
     }
-    format!("dnst://{domain}?{}#{encoded_label}", params.join("&"))
+    if let Some(rt) = json_str(settings, "record_type") {
+        params.push(format!("record-type={}", url_encode(rt)));
+    }
+    if let Some(cid) = settings.get("clientid_size").and_then(Value::as_u64) {
+        params.push(format!("clientid-size={cid}"));
+    }
+    if let Some(ql) = settings.get("max_qname_len").and_then(Value::as_u64) {
+        params.push(format!("qname-len={ql}"));
+    }
+    if settings
+        .get("dnstt_compat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        params.push("dnstt-compat=1".to_owned());
+    }
+    if let Some(alpn) = json_str(settings, "alpn") {
+        params.push(format!("alpn={}", url_encode(alpn)));
+    }
+    if let Some(sni) = json_str(settings, "sni").or_else(|| json_str(tls, "server_name")) {
+        params.push(format!("sni={}", url_encode(sni)));
+    }
+    if let Some(mkey) = json_str(settings, "mkey") {
+        params.push(format!("mkey={}", url_encode(mkey)));
+    }
+    if let Some(enc) = json_str(settings, "encryption") {
+        params.push(format!("encryption={}", url_encode(enc)));
+    }
+    if let Some(sched) = json_str(settings, "schedule") {
+        params.push(format!("schedule={}", url_encode(sched)));
+    }
+    format!(
+        "dnst://{domain}/{sub_proto}/custom?{}#{encoded_label}",
+        params.join("&")
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1233,5 +1304,56 @@ mod tests {
         assert!(toml.contains("[[inbounds.finalmask.tcp]]"));
         assert!(toml.contains("[[inbounds.fallbacks]]"));
         assert!(toml.contains("dest = \"127.0.0.1:8080\""));
+    }
+
+    #[test]
+    fn all_six_dns_tunnel_protocols_generate_zurvan_uris_and_toml() {
+        let sub = sample_sub();
+        let protos = ["dnstt", "vaydns", "noizdns", "slipstream", "masterdns", "iodine"];
+        let mut inbounds = Vec::new();
+        for (idx, proto) in protos.iter().enumerate() {
+            let mut ib = base_inbound(proto, 5300 + u16::try_from(idx).unwrap_or(0));
+            ib.tag = format!("dns-{proto}");
+            ib.settings_json = serde_json::json!({
+                "dns_protocol": proto,
+                "domain": format!("{proto}.tun.example.com"),
+                "resolvers": "8.8.8.8:53,1.1.1.1:53",
+                "public_key": "0123456789abcdef",
+                "private_key": "fedcba9876543210",
+                "record_type": "TXT",
+                "schedule": "round-robin",
+                "mkey": "master-secret",
+                "encryption": "aes-128-gcm",
+                "dnstt_compat": *proto == "vaydns",
+            })
+            .to_string();
+            inbounds.push(ib);
+        }
+
+        let uris = build_share_uris("65.109.191.197", None, &sub, &inbounds, &[]);
+        assert_eq!(uris.len(), 6);
+        for (idx, proto) in protos.iter().enumerate() {
+            let uri = &uris[idx].uri;
+            assert!(uri.starts_with(&format!("dnst://{proto}.tun.example.com/{proto}/custom?")));
+            assert!(uri.contains("token=AliceSecretToken2026"));
+            assert!(uri.contains("resolvers=8.8.8.8%3A53%2C1.1.1.1%3A53"));
+        }
+        assert!(uris[1].uri.contains("dnstt-compat=1"));
+
+        let toml = synthesize_zurvan_toml(
+            &inbounds,
+            &[],
+            &[],
+            &[],
+            &default_split_dns(),
+            &[],
+            &[],
+            "http://127.0.0.1:9090",
+            None,
+        );
+        for proto in protos {
+            assert!(toml.contains(&format!("protocol = \"{proto}\"")));
+            assert!(toml.contains(&format!("domain = \"{proto}.tun.example.com\"")));
+        }
     }
 }

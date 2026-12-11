@@ -75,9 +75,6 @@ const RoutingPage = lazyWithReload(() =>
 const ConfigIdePage = lazyWithReload(() =>
   import("@/pages/ConfigIdePage").then((m) => ({ default: m.ConfigIdePage })),
 );
-const SubscriptionsPage = lazyWithReload(() =>
-  import("@/pages/SubscriptionsPage").then((m) => ({ default: m.SubscriptionsPage })),
-);
 const UsersPage = lazyWithReload(() =>
   import("@/pages/UsersPage").then((m) => ({ default: m.UsersPage })),
 );
@@ -198,7 +195,7 @@ function RootLayout() {
     if (pathname === "/outbounds") return <OutboundsPage />;
     if (pathname === "/routing") return <RoutingPage />;
     if (pathname === "/config") return <ConfigIdePage />;
-    if (pathname === "/subscriptions") return <SubscriptionsPage />;
+    if (pathname === "/subscriptions" || pathname === "/users") return <UsersPage />;
     if (pathname === "/users") return <UsersPage />;
     if (pathname === "/nodes") return <NodesPage />;
     if (pathname === "/operations") return <OperationsPage />;

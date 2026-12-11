@@ -8,10 +8,10 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
-use didvan_server::accounting::spawn_accounting_task;
+use didvan_server::accounting::{spawn_accounting_task, spawn_notification_dispatcher};
 use didvan_server::auth::password;
 use didvan_server::build_router;
-use didvan_server::routes::system::spawn_backup_scheduler;
+use didvan_server::routes::system::{spawn_backup_scheduler, spawn_tls_renewal_task};
 use didvan_server::routes::zurvan::ensure_zurvan_config;
 use didvan_server::state::AppState;
 use didvan_server::telemetry::{EventBus, spawn_telemetry_tasks};
@@ -143,7 +143,9 @@ async fn main() {
     )
     .with_listen(args.listen);
 
-    spawn_backup_scheduler(db, state.vault.clone(), events);
+    spawn_notification_dispatcher(db.clone(), state.vault.clone(), events.clone());
+    spawn_backup_scheduler(db, state.vault.clone(), events.clone());
+    spawn_tls_renewal_task(events);
 
     let app = build_router(state);
     if let (Some(cert_path), Some(key_path)) = (args.tls_cert.as_deref(), args.tls_key.as_deref()) {

@@ -21,6 +21,18 @@ impl Database {
         rows.iter().map(parse_user_row).collect()
     }
 
+    pub async fn list_users_by_owner(&self, owner_admin_id: Uuid) -> Result<Vec<UserRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, username, email, status, traffic_limit_bytes, traffic_used_bytes, \
+             expire_at, on_hold_duration_secs, ip_limit, sub_token, reset_strategy, \
+             owner_admin_id, created_at, updated_at FROM users WHERE owner_admin_id = ?1 ORDER BY created_at DESC",
+        )
+        .bind(owner_admin_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(parse_user_row).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_user(
         &self,
@@ -396,6 +408,59 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn get_passkey_by_credential_id(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<(Uuid, Uuid, Vec<u8>, i64)>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, admin_id, public_key, sign_count FROM webauthn_credentials WHERE credential_id = ?1 LIMIT 1",
+        )
+        .bind(credential_id)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let id_str: String = r.try_get("id")?;
+        let admin_str: String = r.try_get("admin_id")?;
+        Ok(Some((
+            parse_uuid(&id_str)?,
+            parse_uuid(&admin_str)?,
+            r.try_get("public_key")?,
+            r.try_get("sign_count")?,
+        )))
+    }
+
+    pub async fn list_passkey_credential_ids(
+        &self,
+        admin_id: Option<Uuid>,
+    ) -> Result<Vec<String>, DbError> {
+        let rows = if let Some(aid) = admin_id {
+            sqlx::query("SELECT credential_id FROM webauthn_credentials WHERE admin_id = ?1")
+                .bind(aid.to_string())
+                .fetch_all(self.pool())
+                .await?
+        } else {
+            sqlx::query("SELECT credential_id FROM webauthn_credentials")
+                .fetch_all(self.pool())
+                .await?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(row.try_get("credential_id")?);
+        }
+        Ok(out)
+    }
+
+    pub async fn update_passkey_sign_count(&self, id: Uuid, sign_count: i64) -> Result<(), DbError> {
+        sqlx::query("UPDATE webauthn_credentials SET sign_count = ?1 WHERE id = ?2")
+            .bind(sign_count)
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     pub async fn update_user_status(&self, id: Uuid, status: &str) -> Result<bool, DbError> {
         let now = Utc::now().to_rfc3339();
         let res = sqlx::query("UPDATE users SET status = ?1, updated_at = ?2 WHERE id = ?3")
@@ -585,6 +650,30 @@ impl Database {
         rows.iter().map(parse_reseller_row).collect()
     }
 
+    pub async fn get_reseller_quota(&self, admin_id: Uuid) -> Result<Option<ResellerQuotaView>, DbError> {
+        let row = sqlx::query(
+            "SELECT admin_id, max_users, max_traffic_gb, credit_balance, updated_at \
+             FROM reseller_quotas WHERE admin_id = ?1",
+        )
+        .bind(admin_id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(parse_reseller_row).transpose()
+    }
+
+    pub async fn get_reseller_usage(&self, admin_id: Uuid) -> Result<(i32, i64), DbError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(traffic_limit_bytes), 0) AS total_bytes \
+             FROM users WHERE owner_admin_id = ?1",
+        )
+        .bind(admin_id.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        let cnt: i64 = row.try_get("cnt")?;
+        let total_bytes: i64 = row.try_get("total_bytes")?;
+        Ok((i32::try_from(cnt).unwrap_or(i32::MAX), total_bytes))
+    }
+
     pub async fn upsert_reseller_quota(
         &self,
         req: &UpsertResellerQuotaRequest,
@@ -640,6 +729,25 @@ impl Database {
         Ok(Some((r.try_get("channel_type")?, r.try_get("config_enc")?)))
     }
 
+    pub async fn list_enabled_notification_channels_with_secrets(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, DbError> {
+        let rows = sqlx::query(
+            "SELECT channel_type, config_enc, events_json FROM notification_channels WHERE is_enabled = 1",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.try_get("channel_type")?,
+                row.try_get("config_enc")?,
+                row.try_get("events_json")?,
+            ));
+        }
+        Ok(out)
+    }
+
     pub async fn create_notification_channel(
         &self,
         name: &str,
@@ -684,7 +792,8 @@ impl Database {
         let _ = self.ensure_local_node().await?;
         let rows = sqlx::query(
             "SELECT id, name, address, api_port, is_local, status, tags_json, country_code, \
-             lat, lon, last_seen_at, created_at FROM nodes ORDER BY is_local DESC, created_at ASC",
+             lat, lon, active_connections, cpu_percent, memory_used_bytes, last_seen_at, created_at \
+             FROM nodes ORDER BY is_local DESC, created_at ASC",
         )
         .fetch_all(self.pool())
         .await?;
@@ -722,19 +831,60 @@ impl Database {
             country_code: req.country_code.clone(),
             lat: req.lat,
             lon: req.lon,
+            active_connections: 0,
+            cpu_percent: 0.0,
+            memory_used_bytes: 0,
             last_seen_at: None,
             created_at: now,
         })
     }
 
-    pub async fn touch_node_heartbeat(&self, name: &str) -> Result<bool, DbError> {
+    pub async fn touch_node_heartbeat(
+        &self,
+        name: &str,
+        active_connections: usize,
+        cpu_percent: f32,
+        memory_used_bytes: u64,
+    ) -> Result<bool, DbError> {
         let now = Utc::now().to_rfc3339();
-        let res = sqlx::query("UPDATE nodes SET status = 'online', last_seen_at = ?1 WHERE name = ?2")
-            .bind(&now)
-            .bind(name)
-            .execute(self.pool())
-            .await?;
+        let conn_i = i64::try_from(active_connections).unwrap_or(0);
+        let mem_i = i64::try_from(memory_used_bytes).unwrap_or(0);
+        let res = sqlx::query(
+            "UPDATE nodes SET status = 'online', active_connections = ?1, cpu_percent = ?2, \
+             memory_used_bytes = ?3, last_seen_at = ?4 WHERE name = ?5",
+        )
+        .bind(conn_i)
+        .bind(f64::from(cpu_percent))
+        .bind(mem_i)
+        .bind(&now)
+        .bind(name)
+        .execute(self.pool())
+        .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn mark_stale_nodes_offline(&self, threshold_secs: i64) -> Result<Vec<String>, DbError> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs)).to_rfc3339();
+        let rows = sqlx::query(
+            "SELECT id, name FROM nodes WHERE is_local = 0 AND status = 'online' \
+             AND last_seen_at IS NOT NULL AND last_seen_at < ?1",
+        )
+        .bind(&cutoff)
+        .fetch_all(self.pool())
+        .await?;
+        let mut offline_names = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id_str: String = row.try_get("id")?;
+            let name: String = row.try_get("name")?;
+            let _ = sqlx::query(
+                "UPDATE nodes SET status = 'offline', active_connections = 0 WHERE id = ?1",
+            )
+            .bind(&id_str)
+            .execute(self.pool())
+            .await;
+            offline_names.push(name);
+        }
+        Ok(offline_names)
     }
 
     pub async fn delete_node(&self, id: Uuid) -> Result<bool, DbError> {
@@ -816,6 +966,17 @@ impl Database {
             .await?;
         Ok(res.rows_affected() > 0)
     }
+
+    pub async fn purge_expired_firewall_bans(&self) -> Result<u64, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "DELETE FROM firewall_bans WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+        )
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(res.rows_affected())
+    }
 }
 
 fn parse_user_row(row: &sqlx::sqlite::SqliteRow) -> Result<UserRecord, DbError> {
@@ -893,6 +1054,9 @@ fn parse_node_row(row: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord, DbError> 
     let seen_str: Option<String> = row.try_get("last_seen_at")?;
     let port_i: i64 = row.try_get("api_port")?;
     let local_i: i64 = row.try_get("is_local")?;
+    let conn_i: i64 = row.try_get("active_connections").unwrap_or(0);
+    let cpu_f: f64 = row.try_get("cpu_percent").unwrap_or(0.0);
+    let mem_i: i64 = row.try_get("memory_used_bytes").unwrap_or(0);
     Ok(NodeRecord {
         id: parse_uuid(&id_str)?,
         name: row.try_get("name")?,
@@ -904,6 +1068,9 @@ fn parse_node_row(row: &sqlx::sqlite::SqliteRow) -> Result<NodeRecord, DbError> 
         country_code: row.try_get("country_code")?,
         lat: row.try_get("lat")?,
         lon: row.try_get("lon")?,
+        active_connections: usize::try_from(conn_i).unwrap_or(0),
+        cpu_percent: cpu_f as f32,
+        memory_used_bytes: u64::try_from(mem_i).unwrap_or(0),
         last_seen_at: seen_str.as_deref().map(parse_dt).transpose()?,
         created_at: parse_dt(&created_str)?,
     })

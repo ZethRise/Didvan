@@ -465,9 +465,17 @@ fn write_inbound_section(
             let _ = writeln!(out, "mtu = {mtu}");
         }
         "dns-tunnel" => {
-            let sub_proto = json_str(&settings, "dns_protocol")
-                .or_else(|| json_str(&settings, "protocol"))
-                .unwrap_or("dnstt");
+            let raw_proto = ib.protocol.trim().to_ascii_lowercase();
+            let sub_proto = if matches!(
+                raw_proto.as_str(),
+                "dnstt" | "vaydns" | "noizdns" | "slipstream" | "masterdns" | "iodine"
+            ) {
+                raw_proto.as_str()
+            } else {
+                json_str(&settings, "dns_protocol")
+                    .or_else(|| json_str(&settings, "protocol"))
+                    .unwrap_or("dnstt")
+            };
             let domain = json_str(&settings, "domain").unwrap_or("t.example.com");
             let _ = writeln!(out, "protocol = \"{}\"", escape_toml(sub_proto));
             let _ = writeln!(out, "domain = \"{}\"", escape_toml(domain));
@@ -476,6 +484,19 @@ fn write_inbound_section(
             }
             if let Some(rt) = json_str(&settings, "record_type") {
                 let _ = writeln!(out, "record_type = \"{}\"", escape_toml(rt));
+            }
+            if let Some(cid) = settings.get("clientid_size").and_then(Value::as_u64) {
+                let _ = writeln!(out, "clientid_size = {cid}");
+            }
+            if let Some(ql) = settings.get("max_qname_len").and_then(Value::as_u64) {
+                let _ = writeln!(out, "max_qname_len = {ql}");
+            }
+            if settings
+                .get("dnstt_compat")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let _ = writeln!(out, "dnstt_compat = true");
             }
             if let Some(mkey) = json_str(&settings, "mkey") {
                 let _ = writeln!(out, "mkey = \"{}\"", escape_toml(mkey));
@@ -542,7 +563,8 @@ fn write_inbound_section(
             | "dns-tunnel"
     ) {
         let force_tls = matches!(proto, "hysteria2" | "hysteria1" | "tuic" | "any-tls" | "naive" | "masque");
-        write_tls_section(out, &tls, force_tls);
+        let is_grpc = json_str(&tr, "type").is_some_and(|t| t.eq_ignore_ascii_case("grpc"));
+        write_tls_section(out, &tls, force_tls, is_grpc);
     }
 
     if matches!(proto, "vless" | "vmess" | "trojan") {
@@ -729,7 +751,7 @@ fn format_tuic_user(name: &str, uuid: &str, password: &str) -> String {
     )
 }
 
-fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool) {
+fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool, is_grpc: bool) {
     let sec = json_str(tls, "security").unwrap_or("");
     let enabled = force_tls
         || tls
@@ -753,7 +775,10 @@ fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool) {
         let dest = json_str(tls, "dest").unwrap_or("www.cloudflare.com:443");
         let (handshake_server, handshake_port) = split_host_port(dest, 443);
         let private_key = json_str(tls, "private_key").unwrap_or("");
-        let short_ids = parse_csv_or_array(tls, "short_ids", "short_id");
+        let short_ids: Vec<String> = parse_csv_or_array(tls, "short_ids", "short_id")
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
         let _ = writeln!(out, "[inbounds.tls.reality]");
         let _ = writeln!(out, "enabled = true");
         let _ = writeln!(
@@ -763,20 +788,25 @@ fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool) {
         );
         let _ = writeln!(out, "handshake_port = {handshake_port}");
         let _ = writeln!(out, "private_key = \"{}\"", escape_toml(private_key));
-        if !short_ids.is_empty() {
+        if short_ids.is_empty() {
+            let _ = writeln!(out, "short_ids = [\"\"]");
+        } else {
             let quoted: Vec<String> = short_ids
                 .iter()
                 .map(|s| format!("\"{}\"", escape_toml(s)))
                 .collect();
             let _ = writeln!(out, "short_ids = [{}]", quoted.join(", "));
         }
-        if !server_names.is_empty() {
-            let quoted: Vec<String> = server_names
-                .iter()
-                .map(|s| format!("\"{}\"", escape_toml(s)))
-                .collect();
-            let _ = writeln!(out, "server_names = [{}]", quoted.join(", "));
-        }
+        let effective_sni: Vec<String> = if server_names.is_empty() {
+            vec![handshake_server]
+        } else {
+            server_names
+        };
+        let quoted: Vec<String> = effective_sni
+            .iter()
+            .map(|s| format!("\"{}\"", escape_toml(s)))
+            .collect();
+        let _ = writeln!(out, "server_names = [{}]", quoted.join(", "));
     } else {
         if let Some(cert) = json_str(tls, "certificate_path") {
             let _ = writeln!(out, "certificate_path = \"{}\"", escape_toml(cert));
@@ -784,7 +814,10 @@ fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool) {
         if let Some(key) = json_str(tls, "key_path") {
             let _ = writeln!(out, "key_path = \"{}\"", escape_toml(key));
         }
-        let alpn = parse_csv_or_array(tls, "alpn", "alpn");
+        let mut alpn = parse_csv_or_array(tls, "alpn", "alpn");
+        if is_grpc && !alpn.iter().any(|a| a.eq_ignore_ascii_case("h2")) {
+            alpn.insert(0, "h2".to_owned());
+        }
         if !alpn.is_empty() {
             let quoted: Vec<String> = alpn
                 .iter()
@@ -795,6 +828,7 @@ fn write_tls_section(out: &mut String, tls: &Value, force_tls: bool) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_transport_section(out: &mut String, tr: &Value) {
     let raw_type = json_str(tr, "type").unwrap_or("tcp").to_ascii_lowercase();
     match raw_type.as_str() {
@@ -826,7 +860,8 @@ fn write_transport_section(out: &mut String, tr: &Value) {
         "grpc" => {
             let _ = writeln!(out, "[inbounds.transport]");
             let _ = writeln!(out, "type = \"grpc\"");
-            let svc = json_str(tr, "service_name").unwrap_or("grpc");
+            let raw_svc = json_str(tr, "service_name").unwrap_or("grpc").trim_start_matches('/');
+            let svc = if raw_svc.is_empty() { "grpc" } else { raw_svc };
             let _ = writeln!(out, "service_name = \"{}\"", escape_toml(svc));
         }
         "http-upgrade" | "httpupgrade" => {
@@ -921,7 +956,11 @@ pub fn parse_csv_or_array(val: &Value, array_key: &str, single_key: &str) -> Vec
             return items;
         }
     }
-    if let Some(raw) = val.get(single_key).and_then(Value::as_str) {
+    if let Some(raw) = val
+        .get(array_key)
+        .and_then(Value::as_str)
+        .or_else(|| val.get(single_key).and_then(Value::as_str))
+    {
         return raw
             .split(',')
             .map(str::trim)

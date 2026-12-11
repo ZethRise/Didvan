@@ -854,6 +854,12 @@ pub struct NodeRecord {
     pub country_code: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    #[serde(default)]
+    pub active_connections: usize,
+    #[serde(default)]
+    pub cpu_percent: f32,
+    #[serde(default)]
+    pub memory_used_bytes: u64,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -877,6 +883,24 @@ pub struct AgentHeartbeatRequest {
     pub active_connections: usize,
     pub cpu_percent: f32,
     pub memory_used_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentTrafficDelta {
+    pub name: String,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentTrafficReportRequest {
+    pub node_name: String,
+    #[serde(default)]
+    pub users: Vec<AgentTrafficDelta>,
+    #[serde(default)]
+    pub inbounds: Vec<AgentTrafficDelta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

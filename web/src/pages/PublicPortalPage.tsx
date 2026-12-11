@@ -2,13 +2,25 @@ import { useQuery } from "@tanstack/react-query";
 import { Shield } from "lucide-react";
 import { motion } from "motion/react";
 import { QRCodeSVG } from "qrcode.react";
+import { useState } from "react";
 import { CopyableField } from "@/components/ui/origin-inputs";
-import { Badge, Card, InlineAlert } from "@/components/ui/primitives";
+import { Badge, Card, InlineAlert, Input } from "@/components/ui/primitives";
 import { proxyApi } from "@/lib/api";
 import { EASE_OUT } from "@/lib/motion";
-import { formatBytes } from "@/lib/utils";
+import { formatBytes, formatLabel } from "@/lib/utils";
+
+function applyResolverOverride(uri: string, customResolver: string): string {
+  const clean = customResolver.trim();
+  if (!clean || !uri.startsWith("dnst://")) return uri;
+  const [withoutHash, hash] = uri.split("#");
+  const [base, query] = withoutHash.split("?");
+  const params = new URLSearchParams(query ?? "");
+  params.set("resolvers", clean);
+  return `${base}?${params.toString()}${hash ? `#${hash}` : ""}`;
+}
 
 export function PublicPortalPage({ token }: { token: string }) {
+  const [customResolver, setCustomResolver] = useState("");
   const { data, isLoading, error } = useQuery({
     queryKey: ["public-portal", token],
     queryFn: () => proxyApi.publicPortal(token),
@@ -86,11 +98,24 @@ export function PublicPortalPage({ token }: { token: string }) {
           </div>
           <CopyableField label="Subscription URL" value={data.sub_url} />
           <div className="space-y-2.5 pt-2 border-t border-[#6E6E6E]/25">
+            {data.uris.some((u) => u.uri.startsWith("dnst://")) && (
+              <div className="space-y-1.5 pb-1">
+                <label className="text-xs font-medium text-[#FDFDFD]/80">
+                  Custom DNS Resolver Override (Optional)
+                </label>
+                <Input
+                  value={customResolver}
+                  onChange={(e) => setCustomResolver(e.target.value)}
+                  placeholder="e.g. 8.8.8.8:53 or your local ISP DNS IP:53"
+                  className="font-mono text-xs"
+                />
+              </div>
+            )}
             {data.uris.map((item) => (
               <CopyableField
                 key={item.tag}
-                label={`${item.tag} (${item.protocol})`}
-                value={item.uri}
+                label={`${item.tag} (${formatLabel(item.protocol)})`}
+                value={applyResolverOverride(item.uri, customResolver)}
               />
             ))}
           </div>

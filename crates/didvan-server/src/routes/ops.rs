@@ -10,12 +10,13 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
 use didvan_shared::{
-    AdminRole, AgentHeartbeatRequest, AgentSyncResponse, AlertSeverity, BulkUserActionRequest,
-    CreateFirewallBanRequest, CreateNodeRequest, CreateNotificationChannelRequest,
-    CreatePlanPresetRequest, CreateUserRequest, FirewallApplyResponse, FirewallBanRecord,
-    NftablesPreviewResponse, NodeRecord, NotificationChannelView, PlanPresetRecord,
-    ResellerQuotaView, RouteTraceRequest, RouteTraceResponse, TrafficRollupPoint,
-    UpdateUserRequest, UpsertResellerQuotaRequest, UserRecord,
+    AdminRole, AgentHeartbeatRequest, AgentSyncResponse, AgentTrafficReportRequest, AlertSeverity,
+    BulkUserActionRequest, CreateFirewallBanRequest, CreateNodeRequest,
+    CreateNotificationChannelRequest, CreatePlanPresetRequest, CreateUserRequest,
+    FirewallApplyResponse, FirewallBanRecord, NftablesPreviewResponse, NodeRecord,
+    NotificationChannelView, PlanPresetRecord, ResellerQuotaView, RouteTraceRequest,
+    RouteTraceResponse, TrafficRollupPoint, UpdateUserRequest, UpsertResellerQuotaRequest,
+    UserRecord,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,7 +42,11 @@ pub async fn list_users(
     auth: AuthContext,
 ) -> Result<Json<Vec<UserRecord>>, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
-    let users = state.db.list_users().await?;
+    let users = if auth.admin.role == AdminRole::Reseller {
+        state.db.list_users_by_owner(auth.admin.id).await?
+    } else {
+        state.db.list_users().await?
+    };
     Ok(Json(users))
 }
 
@@ -59,6 +64,24 @@ pub async fn create_user(
     }
     let limit_bytes = i64::try_from(req.traffic_limit_gb.saturating_mul(1024 * 1024 * 1024))
         .unwrap_or(i64::MAX);
+    if auth.admin.role == AdminRole::Reseller
+        && let Some(quota) = state.db.get_reseller_quota(auth.admin.id).await?
+    {
+        let (used_users, used_bytes) = state.db.get_reseller_usage(auth.admin.id).await?;
+        if quota.max_users > 0 && used_users >= quota.max_users {
+            return Err(ApiError::Forbidden(format!(
+                "reseller user limit reached ({used_users}/{})",
+                quota.max_users
+            )));
+        }
+        let max_bytes = quota.max_traffic_gb.saturating_mul(1024 * 1024 * 1024);
+        if max_bytes > 0 && used_bytes.saturating_add(limit_bytes) > max_bytes {
+            return Err(ApiError::Forbidden(format!(
+                "reseller traffic allocation exceeds quota ({} GB)",
+                quota.max_traffic_gb
+            )));
+        }
+    }
     let (status, expire_at, on_hold_secs) = if let Some(hold_days) = req.on_hold_days.filter(|&d| d > 0) {
         ("on_hold", None, Some(i64::from(hold_days) * 86_400))
     } else {
@@ -105,6 +128,11 @@ pub async fn bulk_user_action(
     auth.require_role(AdminRole::Reseller)?;
     for id in req.ids {
         let user_opt = state.db.get_user_by_id(id).await?;
+        if auth.admin.role == AdminRole::Reseller
+            && user_opt.as_ref().and_then(|u| u.owner_admin_id) != Some(auth.admin.id)
+        {
+            return Err(ApiError::Forbidden("resellers can only manage their own users".to_owned()));
+        }
         match req.action.as_str() {
             "enable" => {
                 let _ = state.db.update_user_status(id, "active").await?;
@@ -200,9 +228,12 @@ pub async fn create_notification_channel(
     if req.name.trim().is_empty() {
         return Err(ApiError::BadRequest("channel name is required".to_owned()));
     }
-    if !matches!(req.channel_type.as_str(), "discord" | "webhook") {
+    if !matches!(
+        req.channel_type.as_str(),
+        "discord" | "telegram" | "slack" | "smtp" | "email" | "webhook"
+    ) {
         return Err(ApiError::BadRequest(
-            "supported channel types are 'discord' and 'webhook'".to_owned(),
+            "supported channel types are discord, telegram, slack, smtp, email, and webhook".to_owned(),
         ));
     }
     let enc = state
@@ -458,9 +489,73 @@ pub async fn agent_heartbeat(
     Json(req): Json<AgentHeartbeatRequest>,
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Admin)?;
-    let updated = state.db.touch_node_heartbeat(&req.node_name).await?;
+    let updated = state
+        .db
+        .touch_node_heartbeat(
+            &req.node_name,
+            req.active_connections,
+            req.cpu_percent,
+            req.memory_used_bytes,
+        )
+        .await?;
     if !updated {
         return Err(ApiError::NotFound("node not registered".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn agent_traffic_report(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<AgentTrafficReportRequest>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    for item in req.users {
+        if item.bytes_up == 0 && item.bytes_down == 0 {
+            continue;
+        }
+        if let Ok(Some((user_id, status, limit, used))) = state
+            .db
+            .record_user_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
+            .await
+            && status == "active"
+            && limit > 0
+            && used >= limit
+        {
+            let _ = state.db.update_user_status(user_id, "limited").await;
+            let _ = state.zurvan.api.remove_user(&item.name).await;
+            state.events.publish_alert(
+                AlertSeverity::Warning,
+                "Quota Exceeded",
+                format!(
+                    "User '{}' reached traffic cap via node '{}' and was suspended",
+                    item.name, req.node_name
+                ),
+            );
+        }
+    }
+    for item in req.inbounds {
+        if item.bytes_up == 0 && item.bytes_down == 0 {
+            continue;
+        }
+        if let Ok(Some((inbound_id, is_enabled, limit, used))) = state
+            .db
+            .record_inbound_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
+            .await
+            && is_enabled
+            && limit > 0
+            && used >= limit
+        {
+            let _ = state.db.set_inbound_enabled(inbound_id, false).await;
+            state.events.publish_alert(
+                AlertSeverity::Warning,
+                "Inbound Traffic Cap Reached",
+                format!(
+                    "Inbound '{}' reached its total flow cap via node '{}' and was disabled",
+                    item.name, req.node_name
+                ),
+            );
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -614,7 +709,22 @@ pub async fn nftables_preview(
     }
     let mut port_count = 0usize;
     for ib in inbounds.iter().filter(|i| i.is_enabled) {
-        let l4 = if matches!(ib.protocol.as_str(), "hysteria2" | "tuic_v5" | "wireguard" | "amneziawg") {
+        let l4 = if matches!(
+            ib.protocol.as_str(),
+            "hysteria2"
+                | "tuic"
+                | "tuic_v5"
+                | "wire-guard"
+                | "wireguard"
+                | "amneziawg"
+                | "dns-tunnel"
+                | "dnstt"
+                | "vaydns"
+                | "noizdns"
+                | "slipstream"
+                | "masterdns"
+                | "iodine"
+        ) {
             "udp"
         } else {
             "tcp"
@@ -634,9 +744,33 @@ pub async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<UserRecord>, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
+    let existing = state
+        .db
+        .get_user_by_id(id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("user not found".to_owned()))?;
+    if auth.admin.role == AdminRole::Reseller && existing.owner_admin_id != Some(auth.admin.id) {
+        return Err(ApiError::Forbidden("resellers can only update their own users".to_owned()));
+    }
     let limit_bytes = req
         .traffic_limit_gb
         .map(|gb| i64::try_from(gb.saturating_mul(1024 * 1024 * 1024)).unwrap_or(i64::MAX));
+    if auth.admin.role == AdminRole::Reseller
+        && let Some(new_limit) = limit_bytes
+        && let Some(quota) = state.db.get_reseller_quota(auth.admin.id).await?
+    {
+        let (_, used_bytes) = state.db.get_reseller_usage(auth.admin.id).await?;
+        let projected = used_bytes
+            .saturating_sub(existing.traffic_limit_bytes)
+            .saturating_add(new_limit);
+        let max_bytes = quota.max_traffic_gb.saturating_mul(1024 * 1024 * 1024);
+        if max_bytes > 0 && projected > max_bytes {
+            return Err(ApiError::Forbidden(format!(
+                "reseller traffic allocation exceeds quota ({} GB)",
+                quota.max_traffic_gb
+            )));
+        }
+    }
     let expire_at = req
         .expire_days
         .filter(|&d| d > 0)
