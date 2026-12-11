@@ -20,6 +20,14 @@ info() {
   printf "  %s▸%s %s\n" "$C_BLUE$C_BOLD" "$C_RESET" "$1"
 }
 
+ok() {
+  printf "  %s✓%s %s\n" "$C_BLUE$C_BOLD" "$C_RESET" "$1"
+}
+
+warn() {
+  printf "  %s!%s %s\n" "$C_ORANGE$C_BOLD" "$C_RESET" "$1" >&2
+}
+
 fail() {
   printf "  %s✗%s %s\n" "$C_ORANGE$C_BOLD" "$C_RESET" "$1" >&2
   exit 1
@@ -316,7 +324,7 @@ issue_letsencrypt_cert() {
   if ! "$acme_bin" --install-cert -d "$target" --ecc \
     --fullchain-file "$cert_file" \
     --key-file "$key_file" \
-    --reloadcmd "systemctl restart didvan.service"; then
+    --reloadcmd "systemctl restart didvan.service 2>/dev/null || true"; then
     warn "Certificate install step failed; falling back to HTTP."
     return 1
   fi
