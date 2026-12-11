@@ -708,6 +708,7 @@ pub async fn nftables_preview(
         }
     }
     let mut port_count = 0usize;
+    let mut hop_redirects: Vec<(String, u16)> = Vec::new();
     for ib in inbounds.iter().filter(|i| i.is_enabled) {
         let l4 = if matches!(
             ib.protocol.as_str(),
@@ -731,8 +732,33 @@ pub async fn nftables_preview(
         };
         let _ = writeln!(script, "    {l4} dport {} accept", ib.port);
         port_count += 1;
+        if ib.protocol == "hysteria2"
+            && let Ok(settings) = serde_json::from_str::<Value>(&ib.settings_json)
+            && let Some(raw_hop) = settings
+                .get("port_hopping")
+                .or_else(|| settings.get("ports"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            for range in raw_hop.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if range.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    let _ = writeln!(script, "    udp dport {range} accept");
+                    hop_redirects.push((range.to_owned(), ib.port));
+                }
+            }
+        }
     }
     script.push_str("  }\n}\n");
+    if !hop_redirects.is_empty() {
+        script.push_str(
+            "\ntable inet didvan_hy2_hop {\n  chain prerouting {\n    type nat hook prerouting priority dstnat; policy accept;\n",
+        );
+        for (range, port) in hop_redirects {
+            let _ = writeln!(script, "    udp dport {range} redirect to :{port}");
+        }
+        script.push_str("  }\n}\n");
+    }
 
     Ok(Json(NftablesPreviewResponse { script, port_count }))
 }

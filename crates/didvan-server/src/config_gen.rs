@@ -357,6 +357,11 @@ fn write_inbound_section(
                 entries.push(format_password_user("default", &ib.id.to_string()));
             }
             let _ = writeln!(out, "users = [{}]", entries.join(", "));
+            if let Some(mport) = json_str(&settings, "port_hopping")
+                .or_else(|| json_str(&settings, "ports"))
+            {
+                let _ = writeln!(out, "ports = \"{}\"", escape_toml(mport));
+            }
             if let Some(obfs_pw) = json_str(&settings, "obfs_password") {
                 let obfs_type = json_str(&settings, "obfs_type").unwrap_or("salamander");
                 let _ = writeln!(out, "[inbounds.obfs]");

@@ -86,11 +86,62 @@ pub async fn auto_sync_zurvan(
         .db
         .insert_config_revision(generation, &config_toml, author_admin_id, summary)
         .await;
+    let _ = sync_hy2_port_hopping_nft(state).await;
     state.events.publish_alert(
         AlertSeverity::Info,
         "Zurvan Config Synced",
         format!("{summary} (gen {generation})"),
     );
+    Ok(())
+}
+
+async fn sync_hy2_port_hopping_nft(state: &AppState) -> Result<(), ()> {
+    use std::fmt::Write;
+    let inbounds = state.db.list_inbounds().await.map_err(|_| ())?;
+    let mut redirects: Vec<(String, u16)> = Vec::new();
+    for ib in inbounds
+        .iter()
+        .filter(|i| i.is_enabled && i.protocol == "hysteria2")
+    {
+        if let Ok(settings) = serde_json::from_str::<Value>(&ib.settings_json)
+            && let Some(raw_hop) = settings
+                .get("port_hopping")
+                .or_else(|| settings.get("ports"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            for range in raw_hop.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if range.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    redirects.push((range.to_owned(), ib.port));
+                }
+            }
+        }
+    }
+    if redirects.is_empty() {
+        return Ok(());
+    }
+    let mut script = String::from(
+        "table inet didvan_hy2_hop\ndelete table inet didvan_hy2_hop\ntable inet didvan_hy2_hop {\n  chain prerouting {\n    type nat hook prerouting priority dstnat; policy accept;\n",
+    );
+    for (range, port) in redirects {
+        let _ = writeln!(script, "    udp dport {range} redirect to :{port}");
+    }
+    script.push_str("  }\n}\n");
+
+    let mut child = tokio::process::Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(script.as_bytes()).await;
+    }
+    let _ = child.wait().await;
     Ok(())
 }
 

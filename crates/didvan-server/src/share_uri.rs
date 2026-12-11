@@ -975,6 +975,49 @@ pub fn render_subscription(
                 let _ = writeln!(toml, "\n[[outbounds]]");
                 let _ = writeln!(toml, "tag = \"{}\"", escape_toml(&ib.tag));
                 let _ = writeln!(toml, "type = \"{proto}\"");
+                if proto == "dns-tunnel" {
+                    let lower_p = ib.protocol.trim().to_ascii_lowercase();
+                    let sub_proto = if matches!(
+                        lower_p.as_str(),
+                        "dnstt" | "vaydns" | "noizdns" | "slipstream" | "masterdns" | "iodine"
+                    ) {
+                        lower_p.as_str()
+                    } else {
+                        json_str(&settings, "dns_protocol")
+                            .or_else(|| json_str(&settings, "protocol"))
+                            .unwrap_or("dnstt")
+                    };
+                    let domain = json_str(&settings, "domain").unwrap_or(host);
+                    let resolvers = parse_csv_or_array(&settings, "resolvers", "resolver");
+                    let _ = writeln!(toml, "protocol = \"{}\"", escape_toml(sub_proto));
+                    let _ = writeln!(toml, "domain = \"{}\"", escape_toml(domain));
+                    if resolvers.is_empty() {
+                        let _ = writeln!(toml, "resolvers = [\"{}:{}\"]", escape_toml(host), ib.port);
+                    } else {
+                        let quoted: Vec<String> = resolvers
+                            .iter()
+                            .map(|r| format!("\"{}\"", escape_toml(r)))
+                            .collect();
+                        let _ = writeln!(toml, "resolvers = [{}]", quoted.join(", "));
+                    }
+                    let _ = writeln!(toml, "auth_token = \"{}\"", escape_toml(&sub.sub_token));
+                    if let Some(pk) = json_str(&settings, "public_key") {
+                        let _ = writeln!(toml, "pubkey = \"{}\"", escape_toml(pk));
+                    }
+                    if let Some(rt) = json_str(&settings, "record_type") {
+                        let _ = writeln!(toml, "record_type = \"{}\"", escape_toml(rt));
+                    }
+                    if let Some(mkey) = json_str(&settings, "mkey") {
+                        let _ = writeln!(toml, "mkey = \"{}\"", escape_toml(mkey));
+                    }
+                    if let Some(enc) = json_str(&settings, "encryption") {
+                        let _ = writeln!(toml, "encryption = \"{}\"", escape_toml(enc));
+                    }
+                    if let Some(sched) = json_str(&settings, "schedule") {
+                        let _ = writeln!(toml, "schedule = \"{}\"", escape_toml(sched));
+                    }
+                    continue;
+                }
                 let _ = writeln!(toml, "server = \"{}\"", escape_toml(host));
                 let _ = writeln!(toml, "server_port = {}", ib.port);
                 match proto {
@@ -995,6 +1038,16 @@ pub fn render_subscription(
                     }
                     "hysteria2" => {
                         let _ = writeln!(toml, "password = \"{}\"", escape_toml(&sub.sub_token));
+                        if let Some(mport) = json_str(&settings, "port_hopping")
+                            .or_else(|| json_str(&settings, "ports"))
+                        {
+                            let _ = writeln!(toml, "ports = \"{}\"", escape_toml(mport));
+                            let hop = settings
+                                .get("hop_interval")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(30);
+                            let _ = writeln!(toml, "hop_interval = {hop}");
+                        }
                         if let Some(obfs_pw) = json_str(&settings, "obfs_password") {
                             let obfs_type = json_str(&settings, "obfs_type").unwrap_or("salamander");
                             let _ = writeln!(toml, "[outbounds.obfs]");
