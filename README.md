@@ -16,7 +16,8 @@
   <a href="https://www.mozilla.org/en-US/MPL/2.0/"><img src="https://img.shields.io/badge/license-MPL--2.0-6E6E6E?style=for-the-badge" alt="MPL-2.0 License"></a>
 </p>
 
-> **v0.1.0** — **Didvan** (*دیدبان*, old Persian for *Watchman / Sentinel*) is a purpose-built management panel for [Zurvan Core](https://github.com/ZethRise/Zurvan). It compiles the entire backend and React/TypeScript 7 web interface into a single memory-safe Rust binary with zero Node.js runtime on the server.
+> [!WARNING]
+> **v0.1.0** — **Didvan** is a purpose-built management panel for [Zurvan Core](https://github.com/ZethRise/Zurvan). It compiles the entire backend and React/TypeScript 7 web interface into a single memory-safe Rust binary with zero Node.js runtime on the server. it's STILL under development and exprimental. the project is formed and built with the help of AI Agents
 
 ## What Didvan does
 
