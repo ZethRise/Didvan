@@ -344,6 +344,13 @@ PANEL_SCHEME="http"
 PANEL_HOST="$SERVER_IP"
 
 SSL_CHOICE="${DIDVAN_SSL_MODE:-}"
+if [ -z "$SSL_CHOICE" ] && grep -qE '^DIDVAN_TLS_CERT=' "$ENV_FILE" 2>/dev/null; then
+  EXISTING_CERT="$(grep -E '^DIDVAN_TLS_CERT=' "$ENV_FILE" | head -n 1 | cut -d'=' -f2-)"
+  if [ -n "$EXISTING_CERT" ] && [ -f "$EXISTING_CERT" ]; then
+    SSL_CHOICE="keep"
+  fi
+fi
+
 if [ -z "$SSL_CHOICE" ] && [ -r /dev/tty ]; then
   printf "\n"
   printf "  %sPanel SSL / HTTPS Configuration%s\n" "$C_WHITE$C_BOLD" "$C_RESET"
@@ -355,6 +362,15 @@ if [ -z "$SSL_CHOICE" ] && [ -r /dev/tty ]; then
 fi
 
 case "${SSL_CHOICE:-1}" in
+  keep)
+    EXISTING_CERT="$(grep -E '^DIDVAN_TLS_CERT=' "$ENV_FILE" 2>/dev/null | head -n 1 | cut -d'=' -f2- || true)"
+    if [ -n "$EXISTING_CERT" ] && [ -f "$EXISTING_CERT" ]; then
+      PANEL_SCHEME="https"
+      EXISTING_HOST="$(grep -E '^DIDVAN_TLS_HOST=' "$ENV_FILE" 2>/dev/null | head -n 1 | cut -d'=' -f2- || true)"
+      PANEL_HOST="${EXISTING_HOST:-$SERVER_IP}"
+      ok "Keeping existing HTTPS certificate (${EXISTING_CERT})"
+    fi
+    ;;
   2|ip)
     if issue_letsencrypt_cert "$SERVER_IP" "true"; then
       PANEL_SCHEME="https"

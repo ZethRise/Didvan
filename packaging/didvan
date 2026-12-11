@@ -60,21 +60,29 @@ zurvan_badge() {
 
 cmd_status() {
   print_banner
-  local listen port path db_url server_ver zurvan_ver ip mem_info load_avg
+  local listen port path db_url server_ver zurvan_ver ip mem_info load_avg tls_cert tls_host scheme host
   listen="$(read_env_val DIDVAN_LISTEN '0.0.0.0:8443')"
   port="${listen##*:}"
   path="$(read_env_val DIDVAN_PANEL_PATH '/')"
   db_url="$(read_env_val DIDVAN_DATABASE_URL 'sqlite:///var/lib/didvan/didvan.db')"
+  tls_cert="$(read_env_val DIDVAN_TLS_CERT '')"
+  tls_host="$(read_env_val DIDVAN_TLS_HOST '')"
   server_ver="$("$SERVER_BIN" --version 2>/dev/null || echo 'not installed')"
   zurvan_ver="$("$ZURVAN_BIN" --version 2>/dev/null || echo 'not installed')"
   ip="$(detect_ip)"
+  if [ -n "$tls_cert" ] && [ -f "$tls_cert" ]; then
+    scheme="https"
+  else
+    scheme="http"
+  fi
+  host="${tls_host:-$ip}"
   mem_info="$(free -h 2>/dev/null | awk '/Mem:/ {print $3 " / " $2}' || echo 'n/a')"
   load_avg="$(awk '{print $1 ", " $2 ", " $3}' /proc/loadavg 2>/dev/null || echo 'n/a')"
 
   printf "\n"
   printf "  %sPanel Service%s   %s\n" "$C_GREY" "$C_RESET" "$(service_badge)"
   printf "  %sZurvan Core%s     %s\n" "$C_GREY" "$C_RESET" "$(zurvan_badge)"
-  printf "  %sPanel URL%s       %shttp://%s:%s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE$C_BOLD" "$ip" "$port" "$path" "$C_RESET"
+  printf "  %sPanel URL%s       %s%s://%s:%s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE$C_BOLD" "$scheme" "$host" "$port" "$path" "$C_RESET"
   printf "  %sListen Bind%s     %s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE" "$listen" "$C_RESET"
   printf "  %sDidvan Version%s  %s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE" "$server_ver" "$C_RESET"
   printf "  %sZurvan Version%s  %s%s%s\n" "$C_GREY" "$C_RESET" "$C_WHITE" "$zurvan_ver" "$C_RESET"
