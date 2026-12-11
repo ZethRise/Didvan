@@ -79,6 +79,15 @@ impl ZurvanCli {
         self.run_args(&["keygen"]).await
     }
 
+    pub async fn keygen_kind(&self, kind: &str) -> Result<CliCommandOutput, CliError> {
+        let trimmed = kind.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            self.run_args(&["keygen"]).await
+        } else {
+            self.run_args(&["keygen", trimmed]).await
+        }
+    }
+
     pub async fn check_config(&self, config_path: &str) -> Result<CliCommandOutput, CliError> {
         self.run_args(&["check", "-c", config_path, "--dump-redacted"])
             .await

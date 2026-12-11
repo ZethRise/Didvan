@@ -1,6 +1,6 @@
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, Radar, Stethoscope } from "lucide-react";
+import { Activity, GitBranch, KeyRound, Radar, Stethoscope, XCircle } from "lucide-react";
 import { motion } from "motion/react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -16,6 +16,20 @@ export function ZurvanPage() {
     queryFn: api.zurvanStatus,
     refetchInterval: 5000,
   });
+
+  const { data: connections, refetch: refetchConnections } = useQuery({
+    queryKey: ["zurvan-connections"],
+    queryFn: api.zurvanConnections,
+    refetchInterval: 5000,
+  });
+
+  const { data: selectors, refetch: refetchSelectors } = useQuery({
+    queryKey: ["zurvan-selectors"],
+    queryFn: api.zurvanSelectors,
+    refetchInterval: 8000,
+  });
+
+  const [selectorTargets, setSelectorTargets] = useState<Record<string, string>>({});
 
   const [doctorOut, setDoctorOut] = useState<CliCommandOutput | null>(null);
   const [keygenOut, setKeygenOut] = useState<CliCommandOutput | null>(null);
@@ -161,6 +175,127 @@ export function ZurvanPage() {
             <pre className="rounded-lg border border-[#6E6E6E]/30 bg-[#161616] p-3.5 text-xs font-mono text-[#FDFDFD]/90 overflow-x-auto max-h-56 whitespace-pre-wrap">
               {realityOut.stdout || realityOut.stderr}
             </pre>
+          )}
+        </Card>
+      </motion.div>
+
+      <motion.div variants={STAGGER_ITEM} className="grid gap-4 lg:grid-cols-12">
+        <Card className="lg:col-span-8 p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <Activity className="h-4 w-4 text-[#007BB5]" />
+              Live Active Connections
+            </div>
+            <Badge tone="blue" className="font-mono">
+              {(connections ?? []).length} Active
+            </Badge>
+          </div>
+          {(connections ?? []).length === 0 ? (
+            <div className="py-8 text-center text-xs text-[#6E6E6E]">
+              No active proxy sessions reported by Zurvan Core.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#6E6E6E]/25 text-[11px] text-[#6E6E6E] uppercase">
+                    <th className="py-2 pr-3">ID</th>
+                    <th className="py-2 pr-3">Inbound</th>
+                    <th className="py-2 pr-3">Destination</th>
+                    <th className="py-2 pr-3">Up / Down</th>
+                    <th className="py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#6E6E6E]/15 font-mono">
+                  {(connections ?? []).map((conn) => (
+                    <tr key={conn.id}>
+                      <td className="py-2 pr-3 text-[#6E6E6E]">{conn.id}</td>
+                      <td className="py-2 pr-3 text-[#FDFDFD]">{conn.inbound}</td>
+                      <td className="py-2 pr-3 truncate max-w-[240px] text-[#FDFDFD]/85">
+                        {conn.destination}
+                      </td>
+                      <td className="py-2 pr-3 text-[#6E6E6E]">
+                        {conn.upload}B / {conn.download}B
+                      </td>
+                      <td className="py-2 text-right">
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={async () => {
+                            try {
+                              await api.zurvanKillSession(conn.id);
+                              toast.success(`Terminated session #${conn.id}`);
+                              void refetchConnections();
+                            } catch (err) {
+                              toast.error(
+                                err instanceof Error ? err.message : "Failed to kill session",
+                              );
+                            }
+                          }}
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          Kill
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+
+        <Card className="lg:col-span-4 p-5 space-y-3">
+          <div className="flex items-center justify-between text-sm font-semibold">
+            <div className="flex items-center gap-2">
+              <GitBranch className="h-4 w-4 text-[#007BB5]" />
+              Outbound Selectors
+            </div>
+          </div>
+          {(selectors ?? []).length === 0 ? (
+            <div className="py-8 text-center text-xs text-[#6E6E6E]">
+              No active selector groups registered.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {(selectors ?? []).map((sel) => (
+                <div
+                  key={sel.group}
+                  className="space-y-2 rounded-lg border border-[#6E6E6E]/25 bg-[#1D1D1D] p-3"
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-[#FDFDFD]">{sel.group}</span>
+                    <Badge tone="blue">{sel.current}</Badge>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={selectorTargets[sel.group] ?? sel.current}
+                      onChange={(e) =>
+                        setSelectorTargets((prev) => ({ ...prev, [sel.group]: e.target.value }))
+                      }
+                      placeholder="Target outbound tag"
+                      className="h-8 font-mono text-xs"
+                    />
+                    <Button
+                      size="sm"
+                      onClick={async () => {
+                        const target = (selectorTargets[sel.group] ?? sel.current).trim();
+                        if (!target) return;
+                        try {
+                          await api.zurvanSwitchSelector(sel.group, target);
+                          toast.success(`Switched '${sel.group}' to '${target}'`);
+                          void refetchSelectors();
+                        } catch (err) {
+                          toast.error(err instanceof Error ? err.message : "Switch failed");
+                        }
+                      }}
+                    >
+                      Switch
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </Card>
       </motion.div>

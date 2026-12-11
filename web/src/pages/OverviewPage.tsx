@@ -6,7 +6,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { Sparkline } from "@/components/sparkline";
 import { Badge, Button, Card, InlineAlert } from "@/components/ui/primitives";
-import { api, type HostMetricsSnapshot, type ZurvanMetricsSnapshot } from "@/lib/api";
+import { api, opsApi, type HostMetricsSnapshot, type ZurvanMetricsSnapshot } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
 import { formatBytes, formatLabel, formatRate, formatUptime } from "@/lib/utils";
 
@@ -25,6 +25,18 @@ export function OverviewPage({
     queryFn: api.zurvanStatus,
     refetchInterval: 5000,
   });
+
+  const { data: rollups } = useQuery({
+    queryKey: ["traffic-rollups-hourly"],
+    queryFn: () => opsApi.trafficRollups("user", "hourly", 24),
+    refetchInterval: 30000,
+  });
+
+  const rollupMax = Math.max(
+    1,
+    ...(rollups ?? []).map((p) => p.bytes_up + p.bytes_down),
+  );
+  const rollupTotal = (rollups ?? []).reduce((acc, p) => acc + p.bytes_up + p.bytes_down, 0);
 
   const memPct =
     latestHost && latestHost.memory_total_bytes > 0
@@ -233,6 +245,40 @@ export function OverviewPage({
               ? `${formatBytes(latestHost.swap_used_bytes)} / ${formatBytes(latestHost.swap_total_bytes)}`
               : "--"}
           </div>
+        </Card>
+      </motion.div>
+
+      <motion.div variants={STAGGER_ITEM}>
+        <Card className="p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <ArrowDownUp className="h-4 w-4 text-[#007BB5]" strokeWidth={1.75} />
+              24-Hour Historical Traffic Rollup
+            </div>
+            <Badge tone="blue" className="font-mono">
+              {formatBytes(rollupTotal)}
+            </Badge>
+          </div>
+          {(rollups ?? []).length === 0 ? (
+            <div className="py-4 text-xs text-[#6E6E6E]">
+              Hourly traffic buckets will appear here as users transfer data through Zurvan Core.
+            </div>
+          ) : (
+            <div className="flex h-20 items-end gap-1 pt-2">
+              {(rollups ?? []).map((pt) => {
+                const total = pt.bytes_up + pt.bytes_down;
+                const pct = Math.max(6, Math.round((total / rollupMax) * 100));
+                return (
+                  <div
+                    key={pt.bucket_ts}
+                    title={`${pt.bucket_ts}: ${formatBytes(total)}`}
+                    className="flex-1 rounded-t bg-[#007BB5] transition-opacity hover:opacity-80"
+                    style={{ height: `${pct}%` }}
+                  />
+                );
+              })}
+            </div>
+          )}
         </Card>
       </motion.div>
     </motion.div>

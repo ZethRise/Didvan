@@ -10,9 +10,10 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::{AuthContext, password};
-use crate::config_gen::{build_share_uris, render_subscription};
 use crate::error::ApiError;
+use crate::share_uri::{build_share_uris, render_subscription};
 use crate::state::AppState;
+use crate::sync::{sync_user_live_add, sync_user_live_remove};
 
 #[derive(Debug, Deserialize)]
 pub struct SubFormatQuery {
@@ -70,6 +71,7 @@ pub async fn create_subscription(
             Some(auth.admin.id),
         )
         .await?;
+    sync_user_live_add(&state, created.id).await;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -79,8 +81,12 @@ pub async fn delete_subscription(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
+    let existing = state.db.get_user_by_id(id).await?;
     if !state.db.delete_subscription(id).await? {
         return Err(ApiError::NotFound("subscription not found".to_owned()));
+    }
+    if let Some(u) = existing {
+        sync_user_live_remove(&state, &u.username).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -98,8 +104,9 @@ pub async fn subscription_uris(
         .await?
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
+    let bindings = state.db.list_all_user_inbound_bindings().await?;
     let host = extract_host(&headers);
-    Ok(Json(build_share_uris(&host, &sub, &inbounds)))
+    Ok(Json(build_share_uris(&host, None, &sub, &inbounds, &bindings)))
 }
 
 pub async fn public_portal_data(
@@ -113,12 +120,13 @@ pub async fn public_portal_data(
         .await?
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
+    let bindings = state.db.list_all_user_inbound_bindings().await?;
     let host = extract_host(&headers);
     let full_host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("127.0.0.1:8443");
-    let uris = build_share_uris(&host, &sub, &inbounds);
+    let uris = build_share_uris(&host, None, &sub, &inbounds, &bindings);
 
     Ok(Json(PublicSubPortalData {
         username: sub.username,
@@ -143,6 +151,7 @@ pub async fn public_sub_endpoint(
         .await?
         .ok_or_else(|| ApiError::NotFound("subscription not found".to_owned()))?;
     let inbounds = state.db.list_inbounds().await?;
+    let bindings = state.db.list_all_user_inbound_bindings().await?;
     let host = extract_host(&headers);
 
     let ua = headers
@@ -163,7 +172,7 @@ pub async fn public_sub_endpoint(
         }
     });
 
-    let (content_type, body) = render_subscription(format, &host, &sub, &inbounds);
+    let (content_type, body) = render_subscription(format, &host, None, &sub, &inbounds, &bindings);
     let expire_ts = sub.expire_at.map_or(0, |dt| dt.timestamp());
     let userinfo = format!(
         "upload=0; download={}; total={}; expire={expire_ts}",

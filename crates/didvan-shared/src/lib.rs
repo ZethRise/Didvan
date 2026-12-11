@@ -313,19 +313,61 @@ pub struct ApiErrorBody {
     pub message: String,
 }
 
+fn default_share_address_strategy() -> String {
+    "panel_host".to_owned()
+}
+
+fn default_sub_sort_order() -> i32 {
+    1
+}
+
+fn default_traffic_reset_strategy() -> String {
+    "never".to_owned()
+}
+
+fn default_sniff_protocols_json() -> String {
+    r#"["http","tls","quic"]"#.to_owned()
+}
+
+fn default_empty_object_json() -> String {
+    "{}".to_owned()
+}
+
+fn default_empty_array_json() -> String {
+    "[]".to_owned()
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct InboundRecord {
     pub id: Uuid,
     pub node_id: Uuid,
     pub tag: String,
+    pub remark: String,
     pub protocol: String,
     pub listen: String,
     pub port: u16,
+    pub share_address_strategy: String,
+    pub share_host_override: Option<String>,
+    pub sub_sort_order: i32,
+    pub traffic_limit_bytes: i64,
+    pub traffic_used_bytes: i64,
+    pub traffic_reset_strategy: String,
+    pub expire_at: Option<DateTime<Utc>>,
     pub settings_json: String,
     pub tls_json: String,
     pub transport_json: String,
     pub sniff_enabled: bool,
+    pub sniff_override_destination: bool,
+    pub sniff_protocols_json: String,
+    pub sockopt_json: String,
+    pub finalmask_json: String,
+    pub fallbacks_json: String,
+    pub allow_all_users: bool,
     pub is_enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -335,14 +377,110 @@ pub struct InboundRecord {
 #[ts(export)]
 pub struct UpsertInboundRequest {
     pub tag: String,
+    #[serde(default)]
+    pub remark: String,
     pub protocol: String,
     pub listen: String,
     pub port: u16,
+    #[serde(default = "default_share_address_strategy")]
+    pub share_address_strategy: String,
+    #[serde(default)]
+    pub share_host_override: Option<String>,
+    #[serde(default = "default_sub_sort_order")]
+    pub sub_sort_order: i32,
+    #[serde(default)]
+    pub traffic_limit_bytes: i64,
+    #[serde(default = "default_traffic_reset_strategy")]
+    pub traffic_reset_strategy: String,
+    #[serde(default)]
+    pub expire_at: Option<DateTime<Utc>>,
     pub settings_json: String,
     pub tls_json: String,
     pub transport_json: String,
     pub sniff_enabled: bool,
+    #[serde(default)]
+    pub sniff_override_destination: bool,
+    #[serde(default = "default_sniff_protocols_json")]
+    pub sniff_protocols_json: String,
+    #[serde(default = "default_empty_object_json")]
+    pub sockopt_json: String,
+    #[serde(default = "default_empty_object_json")]
+    pub finalmask_json: String,
+    #[serde(default = "default_empty_array_json")]
+    pub fallbacks_json: String,
+    #[serde(default = "default_true_bool")]
+    pub allow_all_users: bool,
     pub is_enabled: bool,
+}
+
+impl Default for UpsertInboundRequest {
+    fn default() -> Self {
+        Self {
+            tag: String::new(),
+            remark: String::new(),
+            protocol: "vless".to_owned(),
+            listen: "0.0.0.0".to_owned(),
+            port: 443,
+            share_address_strategy: default_share_address_strategy(),
+            share_host_override: None,
+            sub_sort_order: default_sub_sort_order(),
+            traffic_limit_bytes: 0,
+            traffic_reset_strategy: default_traffic_reset_strategy(),
+            expire_at: None,
+            settings_json: default_empty_object_json(),
+            tls_json: default_empty_object_json(),
+            transport_json: default_empty_object_json(),
+            sniff_enabled: true,
+            sniff_override_destination: false,
+            sniff_protocols_json: default_sniff_protocols_json(),
+            sockopt_json: default_empty_object_json(),
+            finalmask_json: default_empty_object_json(),
+            fallbacks_json: default_empty_array_json(),
+            allow_all_users: true,
+            is_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UserInboundBinding {
+    pub user_id: Uuid,
+    pub inbound_id: Uuid,
+    pub credential_kind: String,
+    pub credential_enc: String,
+    pub extra_json: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StructuredKeygenResponse {
+    pub uuid: Option<String>,
+    pub x25519_private: Option<String>,
+    pub x25519_public: Option<String>,
+    pub wg_private: Option<String>,
+    pub wg_public: Option<String>,
+    pub reality_short_id: Option<String>,
+    pub vless_decryption: Option<String>,
+    pub vless_encryption: Option<String>,
+    pub vless_xorpub_dec: Option<String>,
+    pub vless_xorpub_enc: Option<String>,
+    pub ss2022_128_psk: Option<String>,
+    pub ss2022_256_psk: Option<String>,
+    pub dnstt_private: Option<String>,
+    pub dnstt_public: Option<String>,
+    pub raw_stdout: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InboundPreviewResponse {
+    pub zurvan_toml: String,
+    pub sample_share_uri: String,
+    pub warnings: Vec<String>,
+    pub valid: bool,
+    pub validation_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -561,11 +699,78 @@ pub struct CreateUserRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct UpdateUserRequest {
+    pub email: Option<String>,
     pub status: Option<String>,
     pub traffic_limit_gb: Option<u64>,
     pub expire_days: Option<u32>,
     pub ip_limit: Option<i32>,
     pub reset_strategy: Option<String>,
+    pub inbound_ids: Option<Vec<Uuid>>,
+    pub rotate_token: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TrafficRollupPoint {
+    pub bucket_ts: String,
+    pub bytes_up: i64,
+    pub bytes_down: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ActiveConnectionView {
+    pub id: u64,
+    pub inbound: String,
+    pub destination: String,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SelectorEntry {
+    pub group: String,
+    pub current: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SwitchSelectorRequest {
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PasskeyCredentialView {
+    pub id: Uuid,
+    pub credential_id: String,
+    pub label: String,
+    pub sign_count: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreatePasskeyRequest {
+    pub credential_id: String,
+    pub public_key_b64: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentSyncResponse {
+    pub config_toml: String,
+    pub config_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FirewallApplyResponse {
+    pub applied: bool,
+    pub message: String,
+    pub rules_preview: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

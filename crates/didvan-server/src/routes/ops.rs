@@ -1,17 +1,19 @@
 use std::fmt::Write;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
 use didvan_shared::{
-    AdminRole, AgentHeartbeatRequest, AlertSeverity, BulkUserActionRequest,
+    AdminRole, AgentHeartbeatRequest, AgentSyncResponse, AlertSeverity, BulkUserActionRequest,
     CreateFirewallBanRequest, CreateNodeRequest, CreateNotificationChannelRequest,
-    CreatePlanPresetRequest, CreateUserRequest, FirewallBanRecord, NftablesPreviewResponse,
-    NodeRecord, NotificationChannelView, PlanPresetRecord, ResellerQuotaView, RouteTraceRequest,
-    RouteTraceResponse, UpsertResellerQuotaRequest, UserRecord,
+    CreatePlanPresetRequest, CreateUserRequest, FirewallApplyResponse, FirewallBanRecord,
+    NftablesPreviewResponse, NodeRecord, NotificationChannelView, PlanPresetRecord,
+    ResellerQuotaView, RouteTraceRequest, RouteTraceResponse, TrafficRollupPoint,
+    UpdateUserRequest, UpsertResellerQuotaRequest, UserRecord,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use sysinfo::System;
 use uuid::Uuid;
@@ -20,6 +22,14 @@ use crate::accounting::dispatch_notification;
 use crate::auth::{AuthContext, password};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::sync::{sync_user_live_add, sync_user_live_remove, synthesize_current_config};
+
+#[derive(Debug, Deserialize)]
+pub struct RollupQuery {
+    pub entity_type: Option<String>,
+    pub resolution: Option<String>,
+    pub limit: Option<i64>,
+}
 
 pub async fn list_users(
     State(state): State<AppState>,
@@ -78,6 +88,7 @@ pub async fn create_user(
             .bind_user_inbounds(created.id, &req.inbound_ids, &cred_enc)
             .await;
     }
+    sync_user_live_add(&state, created.id).await;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -88,18 +99,26 @@ pub async fn bulk_user_action(
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Reseller)?;
     for id in req.ids {
+        let user_opt = state.db.get_user_by_id(id).await?;
         match req.action.as_str() {
             "enable" => {
                 let _ = state.db.update_user_status(id, "active").await?;
+                sync_user_live_add(&state, id).await;
             }
             "disable" => {
                 let _ = state.db.update_user_status(id, "disabled").await?;
+                if let Some(u) = user_opt {
+                    sync_user_live_remove(&state, &u.username).await;
+                }
             }
             "reset_traffic" => {
                 let _ = state.db.reset_user_traffic(id).await?;
             }
             "delete" => {
                 let _ = state.db.delete_subscription(id).await?;
+                if let Some(u) = user_opt {
+                    sync_user_live_remove(&state, &u.username).await;
+                }
             }
             other => {
                 return Err(ApiError::BadRequest(format!("unknown bulk action: {other}")));
@@ -442,6 +461,146 @@ pub async fn nftables_preview(
     script.push_str("  }\n}\n");
 
     Ok(Json(NftablesPreviewResponse { script, port_count }))
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateUserRequest>,
+) -> Result<Json<UserRecord>, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    let limit_bytes = req
+        .traffic_limit_gb
+        .map(|gb| i64::try_from(gb.saturating_mul(1024 * 1024 * 1024)).unwrap_or(i64::MAX));
+    let expire_at = req
+        .expire_days
+        .filter(|&d| d > 0)
+        .map(|d| Utc::now() + Duration::days(i64::from(d)));
+    let new_token = if req.rotate_token.unwrap_or(false) {
+        Some(password::generate_token())
+    } else {
+        None
+    };
+
+    let updated = state
+        .db
+        .update_user_details(
+            id,
+            req.email.as_deref(),
+            req.status.as_deref(),
+            limit_bytes,
+            expire_at,
+            req.ip_limit,
+            req.reset_strategy.as_deref(),
+            new_token.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("user not found".to_owned()))?;
+
+    if let Some(ref inbound_ids) = req.inbound_ids
+        && let Ok(cred_enc) = state.vault.encrypt(&updated.id.to_string())
+    {
+        let _ = state
+            .db
+            .replace_user_inbounds(updated.id, inbound_ids, &cred_enc)
+            .await;
+    }
+
+    sync_user_live_remove(&state, &updated.username).await;
+    if matches!(updated.status.as_str(), "active" | "on_hold") {
+        sync_user_live_add(&state, updated.id).await;
+    }
+
+    Ok(Json(updated))
+}
+
+pub async fn user_inbound_bindings(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<Uuid>>, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    let ids = state.db.list_user_inbound_ids(id).await?;
+    Ok(Json(ids))
+}
+
+pub async fn traffic_rollups(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+    Query(query): Query<RollupQuery>,
+) -> Result<Json<Vec<TrafficRollupPoint>>, ApiError> {
+    let entity_type = query.entity_type.as_deref().unwrap_or("user");
+    let resolution = query.resolution.as_deref().unwrap_or("hourly");
+    let limit = query.limit.unwrap_or(48);
+    let points = state
+        .db
+        .query_traffic_rollups(entity_type, resolution, limit)
+        .await?;
+    Ok(Json(points))
+}
+
+pub async fn agent_sync(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<AgentSyncResponse>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let config_toml = synthesize_current_config(&state).await?;
+    let config_hash = password::sha256_hex(&config_toml);
+    Ok(Json(AgentSyncResponse {
+        config_toml,
+        config_hash,
+    }))
+}
+
+pub async fn apply_firewall(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<FirewallApplyResponse>, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    let preview = nftables_preview(State(state), auth).await?.0;
+    let output = tokio::process::Command::new("nft")
+        .arg("-f")
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+
+    let Ok(mut child) = output else {
+        return Ok(Json(FirewallApplyResponse {
+            applied: false,
+            message: "nft binary not found on host; preview generated only".to_owned(),
+            rules_preview: preview.script,
+        }));
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(preview.script.as_bytes()).await;
+    }
+
+    match child.wait_with_output().await {
+        Ok(res) if res.status.success() => Ok(Json(FirewallApplyResponse {
+            applied: true,
+            message: format!("Applied nftables ruleset ({} inbound ports)", preview.port_count),
+            rules_preview: preview.script,
+        })),
+        Ok(res) => Ok(Json(FirewallApplyResponse {
+            applied: false,
+            message: format!(
+                "nft exited with {}: {}",
+                res.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&res.stderr).trim()
+            ),
+            rules_preview: preview.script,
+        })),
+        Err(err) => Ok(Json(FirewallApplyResponse {
+            applied: false,
+            message: format!("failed to run nft: {err}"),
+            rules_preview: preview.script,
+        })),
+    }
 }
 
 pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {

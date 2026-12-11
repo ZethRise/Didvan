@@ -82,17 +82,318 @@ impl Database {
         inbound_ids: &[Uuid],
         credential_enc: &str,
     ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
         for inbound_id in inbound_ids {
             let _ = sqlx::query(
-                "INSERT OR IGNORE INTO user_inbounds (user_id, inbound_id, credential_enc) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO user_inbounds (user_id, inbound_id, credential_enc, credential_kind, extra_json, enabled, created_at) \
+                 VALUES (?1, ?2, ?3, 'uuid', '{}', 1, ?4)",
             )
             .bind(user_id.to_string())
             .bind(inbound_id.to_string())
             .bind(credential_enc)
+            .bind(&now)
             .execute(self.pool())
             .await?;
         }
         Ok(())
+    }
+
+    pub async fn upsert_user_inbound_binding(
+        &self,
+        user_id: Uuid,
+        inbound_id: Uuid,
+        credential_kind: &str,
+        credential_enc: &str,
+        extra_json: &str,
+    ) -> Result<(), DbError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO user_inbounds (user_id, inbound_id, credential_enc, credential_kind, extra_json, enabled, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6) \
+             ON CONFLICT(user_id, inbound_id) DO UPDATE SET \
+             credential_enc = excluded.credential_enc, credential_kind = excluded.credential_kind, \
+             extra_json = excluded.extra_json, enabled = 1",
+        )
+        .bind(user_id.to_string())
+        .bind(inbound_id.to_string())
+        .bind(credential_enc)
+        .bind(credential_kind)
+        .bind(extra_json)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_all_user_inbound_bindings(
+        &self,
+    ) -> Result<Vec<didvan_shared::UserInboundBinding>, DbError> {
+        let rows = sqlx::query(
+            "SELECT user_id, inbound_id, credential_kind, credential_enc, extra_json, enabled \
+             FROM user_inbounds WHERE enabled = 1",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let user_str: String = row.try_get("user_id")?;
+            let inbound_str: String = row.try_get("inbound_id")?;
+            let enabled_i: i64 = row.try_get("enabled")?;
+            out.push(didvan_shared::UserInboundBinding {
+                user_id: parse_uuid(&user_str)?,
+                inbound_id: parse_uuid(&inbound_str)?,
+                credential_kind: row.try_get("credential_kind")?,
+                credential_enc: row.try_get("credential_enc")?,
+                extra_json: row.try_get("extra_json")?,
+                enabled: enabled_i != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_user_by_id(&self, id: Uuid) -> Result<Option<didvan_shared::UserRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, username, email, status, traffic_limit_bytes, traffic_used_bytes, \
+             expire_at, on_hold_duration_secs, ip_limit, sub_token, reset_strategy, \
+             owner_admin_id, created_at, updated_at FROM users WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(parse_user_row).transpose()
+    }
+
+    pub async fn list_user_inbound_ids(&self, user_id: Uuid) -> Result<Vec<Uuid>, DbError> {
+        let rows = sqlx::query(
+            "SELECT inbound_id FROM user_inbounds WHERE user_id = ?1 AND enabled = 1",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let s: String = row.try_get("inbound_id")?;
+            out.push(parse_uuid(&s)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn replace_user_inbounds(
+        &self,
+        user_id: Uuid,
+        inbound_ids: &[Uuid],
+        credential_enc: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query("DELETE FROM user_inbounds WHERE user_id = ?1")
+            .bind(user_id.to_string())
+            .execute(self.pool())
+            .await?;
+        self.bind_user_inbounds(user_id, inbound_ids, credential_enc)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_user_details(
+        &self,
+        id: Uuid,
+        email: Option<&str>,
+        status: Option<&str>,
+        traffic_limit_bytes: Option<i64>,
+        expire_at: Option<DateTime<Utc>>,
+        ip_limit: Option<i32>,
+        reset_strategy: Option<&str>,
+        new_sub_token: Option<&str>,
+    ) -> Result<Option<didvan_shared::UserRecord>, DbError> {
+        let Some(existing) = self.get_user_by_id(id).await? else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339();
+        let next_email = email.map(ToOwned::to_owned).or(existing.email);
+        let next_status = status.unwrap_or(&existing.status);
+        let next_limit = traffic_limit_bytes.unwrap_or(existing.traffic_limit_bytes);
+        let next_expire = expire_at.or(existing.expire_at).map(|dt| dt.to_rfc3339());
+        let next_ip_limit = ip_limit.unwrap_or(existing.ip_limit);
+        let next_reset = reset_strategy.unwrap_or(&existing.reset_strategy);
+        let next_token = new_sub_token.unwrap_or(&existing.sub_token);
+
+        sqlx::query(
+            "UPDATE users SET email = ?1, status = ?2, traffic_limit_bytes = ?3, \
+             expire_at = ?4, ip_limit = ?5, reset_strategy = ?6, sub_token = ?7, \
+             updated_at = ?8 WHERE id = ?9",
+        )
+        .bind(next_email.as_deref())
+        .bind(next_status)
+        .bind(next_limit)
+        .bind(next_expire.as_deref())
+        .bind(i64::from(next_ip_limit))
+        .bind(next_reset)
+        .bind(next_token)
+        .bind(&now)
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
+
+        self.get_user_by_id(id).await
+    }
+
+    pub async fn query_traffic_rollups(
+        &self,
+        entity_type: &str,
+        resolution: &str,
+        limit: i64,
+    ) -> Result<Vec<didvan_shared::TrafficRollupPoint>, DbError> {
+        let rows = sqlx::query(
+            "SELECT bucket_ts, SUM(bytes_up) as up_sum, SUM(bytes_down) as down_sum \
+             FROM traffic_rollups WHERE entity_type = ?1 AND resolution = ?2 \
+             GROUP BY bucket_ts ORDER BY bucket_ts DESC LIMIT ?3",
+        )
+        .bind(entity_type)
+        .bind(resolution)
+        .bind(limit.clamp(1, 240))
+        .fetch_all(self.pool())
+        .await?;
+        let mut points: Vec<didvan_shared::TrafficRollupPoint> = rows
+            .into_iter()
+            .filter_map(|r| {
+                Some(didvan_shared::TrafficRollupPoint {
+                    bucket_ts: r.try_get("bucket_ts").ok()?,
+                    bytes_up: r.try_get("up_sum").ok()?,
+                    bytes_down: r.try_get("down_sum").ok()?,
+                })
+            })
+            .collect();
+        points.reverse();
+        Ok(points)
+    }
+
+    pub async fn run_scheduled_traffic_resets(&self) -> Result<u64, DbError> {
+        let now = Utc::now();
+        let day_key = now.format("%Y-%m-%d").to_string();
+        let week_key = now.format("%Y-W%W").to_string();
+        let month_key = now.format("%Y-%m").to_string();
+        let mut reset_total = 0_u64;
+
+        for (strategy, setting_key, current_period) in [
+            ("daily", "last_reset_daily", day_key),
+            ("weekly", "last_reset_weekly", week_key),
+            ("monthly", "last_reset_monthly", month_key),
+        ] {
+            let last = self.get_setting(setting_key).await?;
+            if last.as_deref() == Some(current_period.as_str()) {
+                continue;
+            }
+            let now_str = now.to_rfc3339();
+            let u_res = sqlx::query(
+                "UPDATE users SET traffic_used_bytes = 0, \
+                 status = CASE WHEN status = 'limited' THEN 'active' ELSE status END, \
+                 updated_at = ?1 WHERE reset_strategy = ?2",
+            )
+            .bind(&now_str)
+            .bind(strategy)
+            .execute(self.pool())
+            .await?;
+            let i_res = sqlx::query(
+                "UPDATE inbounds SET traffic_used_bytes = 0, updated_at = ?1 \
+                 WHERE traffic_reset_strategy = ?2",
+            )
+            .bind(&now_str)
+            .bind(strategy)
+            .execute(self.pool())
+            .await?;
+            reset_total = reset_total
+                .saturating_add(u_res.rows_affected())
+                .saturating_add(i_res.rows_affected());
+            let _ = self.set_setting(setting_key, &current_period).await;
+        }
+        Ok(reset_total)
+    }
+
+    pub async fn expire_overdue_inbounds(&self) -> Result<Vec<String>, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let rows = sqlx::query(
+            "SELECT id, tag FROM inbounds WHERE is_enabled = 1 AND expire_at IS NOT NULL AND expire_at <= ?1",
+        )
+        .bind(&now)
+        .fetch_all(self.pool())
+        .await?;
+        let mut tags = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let tag: String = row.try_get("tag")?;
+            sqlx::query("UPDATE inbounds SET is_enabled = 0, updated_at = ?1 WHERE id = ?2")
+                .bind(&now)
+                .bind(&id)
+                .execute(self.pool())
+                .await?;
+            tags.push(tag);
+        }
+        Ok(tags)
+    }
+
+    pub async fn list_passkeys(
+        &self,
+        admin_id: Uuid,
+    ) -> Result<Vec<didvan_shared::PasskeyCredentialView>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, credential_id, label, sign_count, created_at \
+             FROM webauthn_credentials WHERE admin_id = ?1 ORDER BY created_at DESC",
+        )
+        .bind(admin_id.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id_str: String = row.try_get("id")?;
+            let created_str: String = row.try_get("created_at")?;
+            out.push(didvan_shared::PasskeyCredentialView {
+                id: parse_uuid(&id_str)?,
+                credential_id: row.try_get("credential_id")?,
+                label: row.try_get("label")?,
+                sign_count: row.try_get("sign_count")?,
+                created_at: parse_dt(&created_str)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_passkey(
+        &self,
+        admin_id: Uuid,
+        credential_id: &str,
+        public_key: &[u8],
+        label: &str,
+    ) -> Result<didvan_shared::PasskeyCredentialView, DbError> {
+        let id = Uuid::new_v4();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO webauthn_credentials (id, admin_id, credential_id, public_key, sign_count, label, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+        )
+        .bind(id.to_string())
+        .bind(admin_id.to_string())
+        .bind(credential_id)
+        .bind(public_key)
+        .bind(label)
+        .bind(&now_str)
+        .execute(self.pool())
+        .await?;
+        Ok(didvan_shared::PasskeyCredentialView {
+            id,
+            credential_id: credential_id.to_owned(),
+            label: label.to_owned(),
+            sign_count: 0,
+            created_at: now,
+        })
+    }
+
+    pub async fn delete_passkey(&self, admin_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ?1 AND admin_id = ?2")
+            .bind(id.to_string())
+            .bind(admin_id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn update_user_status(&self, id: Uuid, status: &str) -> Result<bool, DbError> {
@@ -127,6 +428,32 @@ impl Database {
         let delta = i64::try_from(bytes_up.saturating_add(bytes_down)).unwrap_or(i64::MAX);
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+
+        let hold_row = sqlx::query(
+            "SELECT id, status, on_hold_duration_secs FROM users WHERE username = ?1 LIMIT 1",
+        )
+        .bind(username)
+        .fetch_optional(self.pool())
+        .await?;
+        if let Some(hr) = hold_row {
+            let st: String = hr.try_get("status")?;
+            let hold_secs: Option<i64> = hr.try_get("on_hold_duration_secs")?;
+            if st == "on_hold" && delta > 0 {
+                let id_s: String = hr.try_get("id")?;
+                let exp = hold_secs
+                    .filter(|&s| s > 0)
+                    .map(|s| (now + chrono::Duration::seconds(s)).to_rfc3339());
+                let _ = sqlx::query(
+                    "UPDATE users SET status = 'active', expire_at = COALESCE(expire_at, ?1), updated_at = ?2 WHERE id = ?3",
+                )
+                .bind(exp.as_deref())
+                .bind(&now_str)
+                .bind(&id_s)
+                .execute(self.pool())
+                .await;
+            }
+        }
+
         sqlx::query(
             "UPDATE users SET traffic_used_bytes = traffic_used_bytes + ?1, updated_at = ?2 WHERE username = ?3",
         )
@@ -136,21 +463,25 @@ impl Database {
         .execute(self.pool())
         .await?;
 
-        let bucket = now.format("%Y-%m-%dT%H:00:00Z").to_string();
+        let hour_bucket = now.format("%Y-%m-%dT%H:00:00Z").to_string();
+        let day_bucket = now.format("%Y-%m-%d").to_string();
         let up_i = i64::try_from(bytes_up).unwrap_or(i64::MAX);
         let down_i = i64::try_from(bytes_down).unwrap_or(i64::MAX);
-        let _ = sqlx::query(
-            "INSERT INTO traffic_rollups (entity_type, entity_id, bucket_ts, resolution, bytes_up, bytes_down) \
-             VALUES ('user', ?1, ?2, 'hourly', ?3, ?4) \
-             ON CONFLICT(entity_type, entity_id, bucket_ts, resolution) DO UPDATE \
-             SET bytes_up = bytes_up + excluded.bytes_up, bytes_down = bytes_down + excluded.bytes_down",
-        )
-        .bind(username)
-        .bind(&bucket)
-        .bind(up_i)
-        .bind(down_i)
-        .execute(self.pool())
-        .await;
+        for (res_name, bucket) in [("hourly", &hour_bucket), ("daily", &day_bucket)] {
+            let _ = sqlx::query(
+                "INSERT INTO traffic_rollups (entity_type, entity_id, bucket_ts, resolution, bytes_up, bytes_down) \
+                 VALUES ('user', ?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(entity_type, entity_id, bucket_ts, resolution) DO UPDATE \
+                 SET bytes_up = bytes_up + excluded.bytes_up, bytes_down = bytes_down + excluded.bytes_down",
+            )
+            .bind(username)
+            .bind(bucket)
+            .bind(res_name)
+            .bind(up_i)
+            .bind(down_i)
+            .execute(self.pool())
+            .await;
+        }
 
         let row = sqlx::query(
             "SELECT id, status, traffic_limit_bytes, traffic_used_bytes FROM users WHERE username = ?1",

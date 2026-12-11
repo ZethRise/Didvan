@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::telemetry::EventBus;
 
+#[allow(clippy::too_many_lines)]
 pub fn spawn_accounting_task(db: Database, zurvan: ZurvanBridge, events: EventBus) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
@@ -34,6 +35,75 @@ pub fn spawn_accounting_task(db: Database, zurvan: ZurvanBridge, events: EventBu
                         );
                     }
                 }
+                let mut inbound_disabled = false;
+                for item in stats.inbounds {
+                    if item.bytes_up == 0 && item.bytes_down == 0 {
+                        continue;
+                    }
+                    if let Ok(Some((inbound_id, is_enabled, limit, used))) = db
+                        .record_inbound_traffic_delta(&item.name, item.bytes_up, item.bytes_down)
+                        .await
+                        && is_enabled
+                        && limit > 0
+                        && used >= limit
+                    {
+                        let _ = db.set_inbound_enabled(inbound_id, false).await;
+                        inbound_disabled = true;
+                        events.publish_alert(
+                            AlertSeverity::Warning,
+                            "Inbound Traffic Cap Reached",
+                            format!("Inbound '{}' reached its total flow cap and was disabled", item.name),
+                        );
+                    }
+                }
+                if let Ok(expired_inbounds) = db.expire_overdue_inbounds().await {
+                    for tag in expired_inbounds {
+                        inbound_disabled = true;
+                        events.publish_alert(
+                            AlertSeverity::Warning,
+                            "Inbound Expired",
+                            format!("Inbound '{tag}' expired and was disabled"),
+                        );
+                    }
+                }
+                if inbound_disabled
+                    && let (Ok(inbounds), Ok(outbounds), Ok(rules), Ok(rule_sets), Ok(users), Ok(bindings)) = (
+                        db.list_inbounds().await,
+                        db.list_outbounds().await,
+                        db.list_routing_rules().await,
+                        db.list_rule_sets().await,
+                        db.list_users().await,
+                        db.list_all_user_inbound_bindings().await,
+                    )
+                {
+                    let dns = match db.get_setting("split_dns_config").await.ok().flatten() {
+                        Some(raw) => serde_json::from_str(&raw)
+                            .unwrap_or_else(|_| crate::config_gen::default_split_dns()),
+                        None => crate::config_gen::default_split_dns(),
+                    };
+                    let toml = crate::config_gen::synthesize_zurvan_toml(
+                        &inbounds,
+                        &outbounds,
+                        &rules,
+                        &rule_sets,
+                        &dns,
+                        &users,
+                        &bindings,
+                        zurvan.api.base_url(),
+                        None,
+                    );
+                    let _ = zurvan.api.trigger_reload(&toml).await;
+                }
+            }
+
+            if let Ok(reset_count) = db.run_scheduled_traffic_resets().await
+                && reset_count > 0
+            {
+                events.publish_alert(
+                    AlertSeverity::Info,
+                    "Scheduled Traffic Reset",
+                    format!("Reset periodic traffic counters for {reset_count} record(s)"),
+                );
             }
 
             if let Ok(expired_users) = db.expire_overdue_users().await {
@@ -89,6 +159,7 @@ fn validate_webhook_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn dispatch_notification(
     channel_type: &str,
     config_json: &str,
@@ -120,6 +191,80 @@ pub async fn dispatch_notification(
                 .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
                 return Err(format!("Discord webhook returned {}", resp.status()));
+            }
+            Ok(())
+        }
+        "telegram" => {
+            let bot_token = cfg
+                .get("bot_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing bot_token".to_owned())?;
+            let chat_id = cfg
+                .get("chat_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing chat_id".to_owned())?;
+            let tg_url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
+            let resp = client
+                .post(&tg_url)
+                .json(&serde_json::json!({
+                    "chat_id": chat_id,
+                    "text": format!("{title}\n\n{body}"),
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Telegram API returned {}", resp.status()));
+            }
+            Ok(())
+        }
+        "slack" => {
+            let raw_url = cfg
+                .get("webhook_url")
+                .or_else(|| cfg.get("url"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing webhook_url".to_owned())?;
+            let url = validate_webhook_url(raw_url)?;
+            let resp = client
+                .post(url)
+                .json(&serde_json::json!({
+                    "text": format!("*{title}*\n{body}"),
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Slack webhook returned {}", resp.status()));
+            }
+            Ok(())
+        }
+        "smtp" | "email" => {
+            let raw_url = cfg
+                .get("relay_url")
+                .or_else(|| cfg.get("url"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing relay_url for email notification".to_owned())?;
+            let to = cfg
+                .get("to")
+                .and_then(Value::as_str)
+                .unwrap_or("admin@localhost");
+            let url = validate_webhook_url(raw_url)?;
+            let resp = client
+                .post(url)
+                .json(&serde_json::json!({
+                    "to": to,
+                    "subject": title,
+                    "text": body,
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("Email relay returned {}", resp.status()));
             }
             Ok(())
         }

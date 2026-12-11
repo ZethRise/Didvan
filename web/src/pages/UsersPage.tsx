@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Info,
   PauseCircle,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -51,6 +52,62 @@ export function UsersPage() {
   const [search, setSearch] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [createOpen, setCreateOpen] = useState(false);
+  const [editUser, setEditUser] = useState<UserRecord | null>(null);
+  const [editEmail, setEditEmail] = useState("");
+  const [editStatus, setEditStatus] = useState("active");
+  const [editLimitGb, setEditLimitGb] = useState("0");
+  const [editExpireDays, setEditExpireDays] = useState("");
+  const [editIpLimit, setEditIpLimit] = useState("0");
+  const [editResetStrategy, setEditResetStrategy] = useState("none");
+  const [editInboundIds, setEditInboundIds] = useState<string[]>([]);
+  const [editRotateToken, setEditRotateToken] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
+
+  const openEditModal = async (u: UserRecord) => {
+    setEditUser(u);
+    setEditEmail(u.email ?? "");
+    setEditStatus(u.status);
+    setEditLimitGb(
+      u.traffic_limit_bytes > 0
+        ? String(Math.round(u.traffic_limit_bytes / (1024 * 1024 * 1024)))
+        : "0",
+    );
+    setEditExpireDays("");
+    setEditIpLimit(String(u.ip_limit));
+    setEditResetStrategy(u.reset_strategy || "none");
+    setEditRotateToken(false);
+    try {
+      const bound = await opsApi.userBindings(u.id);
+      setEditInboundIds(bound);
+    } catch {
+      setEditInboundIds([]);
+    }
+  };
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editUser) return;
+    setEditSaving(true);
+    try {
+      await opsApi.updateUser(editUser.id, {
+        email: editEmail.trim() || null,
+        status: editStatus,
+        traffic_limit_gb: Math.max(0, Number(editLimitGb) || 0),
+        expire_days: editExpireDays.trim() ? Number(editExpireDays) : null,
+        ip_limit: Math.max(0, Number(editIpLimit) || 0),
+        reset_strategy: editResetStrategy,
+        inbound_ids: editInboundIds,
+        rotate_token: editRotateToken,
+      });
+      toast.success(`Updated client '${editUser.username}'`);
+      setEditUser(null);
+      void refetch();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update client");
+    } finally {
+      setEditSaving(false);
+    }
+  };
   const [infoClient, setInfoClient] = useState<UserRecord | null>(null);
   const [infoUris, setInfoUris] = useState<ShareUriItem[]>([]);
   const [copiedSub, setCopiedSub] = useState(false);
@@ -337,6 +394,9 @@ export function UsersPage() {
                       </td>
                       <td className="py-3 text-end">
                         <div className="inline-flex items-center gap-1.5">
+                          <Button size="sm" variant="secondary" onClick={() => void openEditModal(u)}>
+                            <Pencil className="h-3.5 w-3.5" /> Edit
+                          </Button>
                           <Button size="sm" variant="primary" onClick={() => void openInfoModal(u)}>
                             <Info className="h-3.5 w-3.5" /> Info
                           </Button>
@@ -362,6 +422,158 @@ export function UsersPage() {
           </table>
         </Card>
       </motion.div>
+
+      {createPortal(
+        <AnimatePresence>
+          {editUser && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: EASE_OUT }}
+              className="fixed inset-0 z-[100] flex items-center justify-end bg-black/75"
+              onClick={() => setEditUser(null)}
+            >
+              <motion.div
+                initial={{ opacity: 0, x: 40 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 40 }}
+                transition={{ duration: 0.2, ease: EASE_OUT }}
+                onClick={(e) => e.stopPropagation()}
+                className="flex h-full w-full max-w-md flex-col border-l border-[#6E6E6E]/35 bg-[#242424] p-6 text-[#FDFDFD] shadow-2xl"
+              >
+                <div className="mb-4 flex items-center justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold">Edit Client: {editUser.username}</h2>
+                    <p className="font-mono text-xs text-[#6E6E6E]">{editUser.id}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditUser(null)}
+                    className="p-1.5 text-[#6E6E6E] hover:text-[#FDFDFD]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <form
+                  onSubmit={(e) => void handleSaveEdit(e)}
+                  className="flex flex-1 flex-col space-y-4 overflow-y-auto"
+                >
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#6E6E6E]">Status</label>
+                    <AppSelect
+                      value={editStatus}
+                      onValueChange={setEditStatus}
+                      options={[
+                        { value: "active", label: "Active" },
+                        { value: "disabled", label: "Disabled" },
+                        { value: "on_hold", label: "On Hold" },
+                        { value: "limited", label: "Limited" },
+                        { value: "expired", label: "Expired" },
+                      ]}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#6E6E6E]">Email</label>
+                    <Input
+                      value={editEmail}
+                      onChange={(e) => setEditEmail(e.target.value)}
+                      placeholder="client@example.com"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-[#6E6E6E]">Traffic Limit (GB)</label>
+                      <Input
+                        type="number"
+                        value={editLimitGb}
+                        onChange={(e) => setEditLimitGb(e.target.value)}
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-[#6E6E6E]">Extend Expiry (Days)</label>
+                      <Input
+                        type="number"
+                        value={editExpireDays}
+                        onChange={(e) => setEditExpireDays(e.target.value)}
+                        placeholder="Keep current"
+                        className="font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-[#6E6E6E]">IP Limit</label>
+                      <Input
+                        type="number"
+                        value={editIpLimit}
+                        onChange={(e) => setEditIpLimit(e.target.value)}
+                        className="font-mono"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-medium text-[#6E6E6E]">Reset Strategy</label>
+                      <AppSelect
+                        value={editResetStrategy}
+                        onValueChange={setEditResetStrategy}
+                        options={[
+                          { value: "none", label: "Never" },
+                          { value: "daily", label: "Daily" },
+                          { value: "weekly", label: "Weekly" },
+                          { value: "monthly", label: "Monthly" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-xs font-medium text-[#6E6E6E]">Bound Inbounds</label>
+                    <div className="max-h-40 space-y-1.5 overflow-y-auto rounded-lg border border-[#6E6E6E]/25 bg-[#1D1D1D] p-3">
+                      {(inbounds ?? []).map((ib) => {
+                        const checked = editInboundIds.includes(ib.id);
+                        return (
+                          <div key={ib.id} className="flex items-center justify-between text-xs">
+                            <span className="truncate text-[#FDFDFD]">
+                              {ib.remark || ib.tag}{" "}
+                              <span className="font-mono text-[#6E6E6E]">:{ib.port}</span>
+                            </span>
+                            <Switch
+                              checked={checked}
+                              onCheckedChange={(v) =>
+                                setEditInboundIds((prev) =>
+                                  v ? [...prev, ib.id] : prev.filter((x) => x !== ib.id),
+                                )
+                              }
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between rounded-lg border border-[#6E6E6E]/25 bg-[#1D1D1D] px-3 py-2.5">
+                    <div>
+                      <div className="text-xs font-medium text-[#FDFDFD]">Rotate Subscription Token</div>
+                      <div className="text-[11px] text-[#6E6E6E]">
+                        Invalidates old share links and rotates protocol secrets
+                      </div>
+                    </div>
+                    <Switch checked={editRotateToken} onCheckedChange={setEditRotateToken} />
+                  </div>
+                  <div className="mt-auto flex items-center justify-end gap-2 border-t border-[#6E6E6E]/25 pt-4">
+                    <Button type="button" variant="secondary" onClick={() => setEditUser(null)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" disabled={editSaving}>
+                      {editSaving ? "Saving..." : "Save & Sync"}
+                    </Button>
+                  </div>
+                </form>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
 
       {createPortal(
         <AnimatePresence>

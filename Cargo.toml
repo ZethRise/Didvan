@@ -48,6 +48,7 @@ base64 = "0.22"
 data-encoding = "2"
 rand = "0.8"
 rcgen = "0.13"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
 
 dashmap = "6"

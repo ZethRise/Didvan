@@ -29,6 +29,22 @@ struct ApiUsersEnvelope {
     users: Vec<ZurvanDynamicUser>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ReloadEnvelope {
+    #[serde(default)]
+    generation: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ZurvanConnectionsEnvelope {
+    #[serde(default, rename = "downloadTotal")]
+    pub download_total: u64,
+    #[serde(default, rename = "uploadTotal")]
+    pub upload_total: u64,
+    #[serde(default)]
+    pub connections: Vec<serde_json::Value>,
+}
+
 impl ZurvanApiClient {
     pub fn new(base_url: impl Into<String>, auth_token: Option<&str>) -> Result<Self, ApiClientError> {
         let mut headers = HeaderMap::new();
@@ -69,8 +85,8 @@ impl ZurvanApiClient {
         Ok(resp.json::<ZurvanHealthInfo>().await?)
     }
 
-    pub async fn trigger_reload(&self, config_toml: &str) -> Result<(), ApiClientError> {
-        let url = format!("{}/reload", self.base_url);
+    pub async fn trigger_reload(&self, config_toml: &str) -> Result<u64, ApiClientError> {
+        let url = format!("{}/api/v1/reload", self.base_url);
         let resp = self
             .http
             .post(&url)
@@ -86,11 +102,14 @@ impl ZurvanApiClient {
                 body,
             });
         }
-        Ok(())
+        let body = resp.text().await.unwrap_or_default();
+        let generation = serde_json::from_str::<ReloadEnvelope>(&body)
+            .map_or(1, |e| e.generation.max(1));
+        Ok(generation)
     }
 
     pub async fn list_users(&self) -> Result<Vec<ZurvanDynamicUser>, ApiClientError> {
-        let url = format!("{}/users", self.base_url);
+        let url = format!("{}/api/v1/users", self.base_url);
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -111,7 +130,7 @@ impl ZurvanApiClient {
     }
 
     pub async fn add_user(&self, user: &ZurvanDynamicUser) -> Result<(), ApiClientError> {
-        let url = format!("{}/users", self.base_url);
+        let url = format!("{}/api/v1/users", self.base_url);
         let resp = self.http.post(&url).json(user).send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -125,7 +144,7 @@ impl ZurvanApiClient {
     }
 
     pub async fn remove_user(&self, id: &str) -> Result<(), ApiClientError> {
-        let url = format!("{}/users/{id}", self.base_url);
+        let url = format!("{}/api/v1/users/{id}", self.base_url);
         let resp = self.http.delete(&url).send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -140,8 +159,8 @@ impl ZurvanApiClient {
 
     pub async fn query_stats(&self, reset: bool) -> Result<ZurvanStatsResponse, ApiClientError> {
         let suffix = if reset { "?reset=true" } else { "" };
-        let users_url = format!("{}/stats/users{suffix}", self.base_url);
-        let inbounds_url = format!("{}/stats/inbounds{suffix}", self.base_url);
+        let users_url = format!("{}/api/v1/stats/users{suffix}", self.base_url);
+        let inbounds_url = format!("{}/api/v1/stats/inbounds{suffix}", self.base_url);
 
         let users = match self.http.get(&users_url).send().await {
             Ok(resp) if resp.status().is_success() => {
@@ -158,6 +177,62 @@ impl ZurvanApiClient {
         };
 
         Ok(ZurvanStatsResponse { users, inbounds })
+    }
+
+    pub async fn list_connections(&self) -> Result<ZurvanConnectionsEnvelope, ApiClientError> {
+        let url = format!("{}/connections", self.base_url);
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ApiClientError::Status {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(resp.json::<ZurvanConnectionsEnvelope>().await?)
+    }
+
+    pub async fn list_selectors(&self) -> Result<Vec<(String, String)>, ApiClientError> {
+        let url = format!("{}/proxies", self.base_url);
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ApiClientError::Status {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let val = resp.json::<serde_json::Value>().await?;
+        let mut out = Vec::new();
+        if let Some(map) = val.get("proxies").and_then(serde_json::Value::as_object) {
+            for (k, v) in map {
+                if let Some(now) = v.get("now").and_then(serde_json::Value::as_str) {
+                    out.push((k.clone(), now.to_owned()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn switch_selector(&self, group: &str, target: &str) -> Result<(), ApiClientError> {
+        let url = format!("{}/proxies/{group}", self.base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .json(&serde_json::json!({ "name": target }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ApiClientError::Status {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(())
     }
 
     pub async fn kill_session(&self, session_id: u64) -> Result<(), ApiClientError> {

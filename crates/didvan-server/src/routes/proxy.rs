@@ -1,19 +1,24 @@
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use chrono::{Duration, Utc};
 use didvan_shared::{
     AdminRole, AlertSeverity, CertificateView, CliCommandOutput, ConfigRevisionDetail,
     ConvertConfigRequest, CreateCertificateRequest, CreateRuleSetRequest, GeneratedConfigResponse,
-    InboundRecord, OutboundRecord, RoutingRuleRecord, RuleSetRecord, SplitDnsConfig,
-    UpsertInboundRequest, UpsertOutboundRequest, UpsertRoutingRuleRequest,
+    InboundPreviewResponse, InboundRecord, OutboundRecord, RoutingRuleRecord, RuleSetRecord,
+    SplitDnsConfig, SubscriptionProfile, UpsertInboundRequest, UpsertOutboundRequest,
+    UpsertRoutingRuleRequest,
 };
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
-use crate::config_gen::{default_split_dns, synthesize_zurvan_toml};
+use crate::config_gen::{
+    default_split_dns, normalize_zurvan_protocol, synthesize_single_inbound_toml,
+};
 use crate::error::ApiError;
+use crate::share_uri::{build_single_share_uri, resolve_share_host};
 use crate::state::AppState;
+use crate::sync::{auto_sync_zurvan, synthesize_current_config};
 
 const DNS_SETTINGS_KEY: &str = "split_dns_config";
 
@@ -43,6 +48,12 @@ pub async fn create_inbound(
     ensure_inbound_tls_files(&mut req).await?;
     let node_id = state.db.ensure_local_node().await?;
     let created = state.db.create_inbound(node_id, &req).await?;
+    let _ = auto_sync_zurvan(
+        &state,
+        Some(auth.admin.id),
+        &format!("Inbound created: {}", created.tag),
+    )
+    .await;
     state.events.publish_alert(
         AlertSeverity::Info,
         "Inbound Created",
@@ -69,7 +80,127 @@ pub async fn update_inbound(
     if !updated {
         return Err(ApiError::NotFound("inbound not found".to_owned()));
     }
+    let _ = auto_sync_zurvan(
+        &state,
+        Some(auth.admin.id),
+        &format!("Inbound updated: {}", req.tag),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn preview_inbound(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+    headers: HeaderMap,
+    Json(req): Json<UpsertInboundRequest>,
+) -> Result<Json<InboundPreviewResponse>, ApiError> {
+    let now = Utc::now();
+    let sample_id = Uuid::nil();
+    let temp_ib = InboundRecord {
+        id: sample_id,
+        node_id: sample_id,
+        tag: if req.tag.trim().is_empty() {
+            format!("in-{}", req.port)
+        } else {
+            req.tag.trim().to_owned()
+        },
+        remark: if req.remark.trim().is_empty() {
+            req.tag.trim().to_owned()
+        } else {
+            req.remark.trim().to_owned()
+        },
+        protocol: req.protocol.clone(),
+        listen: req.listen.clone(),
+        port: req.port,
+        share_address_strategy: req.share_address_strategy.clone(),
+        share_host_override: req.share_host_override.clone(),
+        sub_sort_order: req.sub_sort_order,
+        traffic_limit_bytes: req.traffic_limit_bytes,
+        traffic_used_bytes: 0,
+        traffic_reset_strategy: req.traffic_reset_strategy.clone(),
+        expire_at: req.expire_at,
+        settings_json: req.settings_json.clone(),
+        tls_json: req.tls_json.clone(),
+        transport_json: req.transport_json.clone(),
+        sniff_enabled: req.sniff_enabled,
+        sniff_override_destination: req.sniff_override_destination,
+        sniff_protocols_json: req.sniff_protocols_json.clone(),
+        sockopt_json: req.sockopt_json.clone(),
+        finalmask_json: req.finalmask_json.clone(),
+        fallbacks_json: req.fallbacks_json.clone(),
+        allow_all_users: req.allow_all_users,
+        is_enabled: req.is_enabled,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut warnings = Vec::new();
+    let proto = normalize_zurvan_protocol(&temp_ib.protocol);
+    let tls_val: serde_json::Value =
+        serde_json::from_str(&temp_ib.tls_json).unwrap_or(serde_json::Value::Null);
+    if tls_val
+        .get("security")
+        .and_then(serde_json::Value::as_str)
+        == Some("reality")
+        && tls_val
+            .get("public_key")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        warnings.push("REALITY public key is empty; generate keys on the Security tab.".to_owned());
+    }
+    if proto == "shadowsocks"
+        && let Ok(s_val) = serde_json::from_str::<serde_json::Value>(&temp_ib.settings_json)
+        && s_val
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m.starts_with("2022-"))
+        && s_val
+            .get("password")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|p| p.trim().is_empty())
+    {
+        warnings.push("Shadowsocks 2022 requires a base64 server iPSK.".to_owned());
+    }
+
+    let panel_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.split(':').next())
+        .filter(|h| !h.is_empty())
+        .unwrap_or("example.com");
+    let host = resolve_share_host(&temp_ib, panel_host, None);
+    let sample_sub = SubscriptionProfile {
+        id: Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888),
+        username: "client".to_owned(),
+        email: None,
+        status: "active".to_owned(),
+        traffic_limit_bytes: 0,
+        traffic_used_bytes: 0,
+        expire_at: None,
+        ip_limit: 0,
+        sub_token: "sample-token-secret".to_owned(),
+        created_at: now,
+    };
+    let sample_share_uri = build_single_share_uri(host, &sample_sub, &temp_ib).uri;
+    let zurvan_toml = synthesize_single_inbound_toml(&temp_ib, &[], &[]);
+    let valid = warnings.is_empty() && req.port > 0;
+    let validation_error = if req.port == 0 {
+        Some("Port must be between 1 and 65535.".to_owned())
+    } else {
+        None
+    };
+
+    let _ = &state;
+    Ok(Json(InboundPreviewResponse {
+        zurvan_toml,
+        sample_share_uri,
+        warnings,
+        valid,
+        validation_error,
+    }))
 }
 
 async fn ensure_inbound_tls_files(req: &mut UpsertInboundRequest) -> Result<(), ApiError> {
@@ -151,6 +282,7 @@ pub async fn delete_inbound(
     if !state.db.delete_inbound(id).await? {
         return Err(ApiError::NotFound("inbound not found".to_owned()));
     }
+    let _ = auto_sync_zurvan(&state, Some(auth.admin.id), "Inbound deleted").await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -389,18 +521,10 @@ pub async fn synthesize_config(
     State(state): State<AppState>,
     _auth: AuthContext,
 ) -> Result<Json<GeneratedConfigResponse>, ApiError> {
-    let _ = state.db.ensure_local_node().await?;
     let inbounds = state.db.list_inbounds().await?;
     let outbounds = state.db.list_outbounds().await?;
     let rules = state.db.list_routing_rules().await?;
-    let rule_sets = state.db.list_rule_sets().await?;
-    let users = state.db.list_users().await?;
-    let dns = match state.db.get_setting(DNS_SETTINGS_KEY).await? {
-        Some(raw) => serde_json::from_str::<SplitDnsConfig>(&raw).unwrap_or_else(|_| default_split_dns()),
-        None => default_split_dns(),
-    };
-
-    let config_toml = synthesize_zurvan_toml(&inbounds, &outbounds, &rules, &rule_sets, &dns, &users);
+    let config_toml = synthesize_current_config(&state).await?;
     Ok(Json(GeneratedConfigResponse {
         config_toml,
         inbound_count: inbounds.iter().filter(|i| i.is_enabled).count(),

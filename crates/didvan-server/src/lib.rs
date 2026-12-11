@@ -4,8 +4,11 @@ pub mod auth;
 pub mod config_gen;
 pub mod error;
 pub mod routes;
+pub mod share_uri;
 pub mod state;
+pub mod sync;
 pub mod telemetry;
+pub mod wg;
 
 use std::net::SocketAddr;
 

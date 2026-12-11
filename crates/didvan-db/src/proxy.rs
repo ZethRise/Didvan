@@ -48,13 +48,100 @@ impl Database {
 
     pub async fn list_inbounds(&self) -> Result<Vec<InboundRecord>, DbError> {
         let rows = sqlx::query(
-            "SELECT id, node_id, tag, protocol, listen, port, settings_json, tls_json, \
-             transport_json, sniff_enabled, is_enabled, created_at, updated_at \
-             FROM inbounds ORDER BY created_at DESC",
+            "SELECT id, node_id, tag, remark, protocol, listen, port, \
+             share_address_strategy, share_host_override, sub_sort_order, \
+             traffic_limit_bytes, traffic_used_bytes, traffic_reset_strategy, expire_at, \
+             settings_json, tls_json, transport_json, sniff_enabled, \
+             sniff_override_destination, sniff_protocols_json, sockopt_json, \
+             finalmask_json, fallbacks_json, allow_all_users, is_enabled, created_at, updated_at \
+             FROM inbounds ORDER BY sub_sort_order ASC, created_at ASC",
         )
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(parse_inbound_row).collect()
+    }
+
+    pub async fn get_inbound(&self, id: Uuid) -> Result<Option<InboundRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, node_id, tag, remark, protocol, listen, port, \
+             share_address_strategy, share_host_override, sub_sort_order, \
+             traffic_limit_bytes, traffic_used_bytes, traffic_reset_strategy, expire_at, \
+             settings_json, tls_json, transport_json, sniff_enabled, \
+             sniff_override_destination, sniff_protocols_json, sockopt_json, \
+             finalmask_json, fallbacks_json, allow_all_users, is_enabled, created_at, updated_at \
+             FROM inbounds WHERE id = ?1",
+        )
+        .bind(id.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        row.as_ref().map(parse_inbound_row).transpose()
+    }
+
+    pub async fn record_inbound_traffic_delta(
+        &self,
+        tag: &str,
+        bytes_up: u64,
+        bytes_down: u64,
+    ) -> Result<Option<(Uuid, bool, i64, i64)>, DbError> {
+        let delta = i64::try_from(bytes_up.saturating_add(bytes_down)).unwrap_or(i64::MAX);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE inbounds SET traffic_used_bytes = traffic_used_bytes + ?1, updated_at = ?2 \
+             WHERE tag = ?3",
+        )
+        .bind(delta)
+        .bind(&now_str)
+        .bind(tag)
+        .execute(self.pool())
+        .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let hour_bucket = now.format("%Y-%m-%dT%H:00:00Z").to_string();
+        let day_bucket = now.format("%Y-%m-%d").to_string();
+        let up_i = i64::try_from(bytes_up).unwrap_or(i64::MAX);
+        let down_i = i64::try_from(bytes_down).unwrap_or(i64::MAX);
+        for (res_name, bucket) in [("hourly", &hour_bucket), ("daily", &day_bucket)] {
+            let _ = sqlx::query(
+                "INSERT INTO traffic_rollups (entity_type, entity_id, bucket_ts, resolution, bytes_up, bytes_down) \
+                 VALUES ('inbound', ?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(entity_type, entity_id, bucket_ts, resolution) DO UPDATE \
+                 SET bytes_up = bytes_up + excluded.bytes_up, bytes_down = bytes_down + excluded.bytes_down",
+            )
+            .bind(tag)
+            .bind(bucket)
+            .bind(res_name)
+            .bind(up_i)
+            .bind(down_i)
+            .execute(self.pool())
+            .await;
+        }
+        let row = sqlx::query(
+            "SELECT id, is_enabled, traffic_limit_bytes, traffic_used_bytes FROM inbounds WHERE tag = ?1 LIMIT 1",
+        )
+        .bind(tag)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id_str: String = row.try_get("id")?;
+        let enabled_i: i64 = row.try_get("is_enabled")?;
+        let limit: i64 = row.try_get("traffic_limit_bytes")?;
+        let used: i64 = row.try_get("traffic_used_bytes")?;
+        Ok(Some((parse_uuid(&id_str)?, enabled_i != 0, limit, used)))
+    }
+
+    pub async fn set_inbound_enabled(&self, id: Uuid, enabled: bool) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query("UPDATE inbounds SET is_enabled = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(i64::from(enabled))
+            .bind(&now)
+            .bind(id.to_string())
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn has_port_conflict(&self, port: u16, exclude_id: Option<Uuid>) -> Result<bool, DbError> {
@@ -82,21 +169,44 @@ impl Database {
         let id = Uuid::new_v4();
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let expire_str = req.expire_at.map(|dt| dt.to_rfc3339());
+        let remark = if req.remark.trim().is_empty() {
+            req.tag.trim().to_owned()
+        } else {
+            req.remark.trim().to_owned()
+        };
         sqlx::query(
-            "INSERT INTO inbounds (id, node_id, tag, protocol, listen, port, settings_json, tls_json, \
-             transport_json, sniff_enabled, is_enabled, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            "INSERT INTO inbounds (id, node_id, tag, remark, protocol, listen, port, \
+             share_address_strategy, share_host_override, sub_sort_order, \
+             traffic_limit_bytes, traffic_used_bytes, traffic_reset_strategy, expire_at, \
+             settings_json, tls_json, transport_json, sniff_enabled, \
+             sniff_override_destination, sniff_protocols_json, sockopt_json, \
+             finalmask_json, fallbacks_json, allow_all_users, is_enabled, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25)",
         )
         .bind(id.to_string())
         .bind(node_id.to_string())
         .bind(req.tag.trim())
+        .bind(&remark)
         .bind(req.protocol.trim())
         .bind(req.listen.trim())
         .bind(i64::from(req.port))
+        .bind(req.share_address_strategy.trim())
+        .bind(req.share_host_override.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(i64::from(req.sub_sort_order))
+        .bind(req.traffic_limit_bytes)
+        .bind(req.traffic_reset_strategy.trim())
+        .bind(expire_str.as_deref())
         .bind(&req.settings_json)
         .bind(&req.tls_json)
         .bind(&req.transport_json)
         .bind(i64::from(req.sniff_enabled))
+        .bind(i64::from(req.sniff_override_destination))
+        .bind(&req.sniff_protocols_json)
+        .bind(&req.sockopt_json)
+        .bind(&req.finalmask_json)
+        .bind(&req.fallbacks_json)
+        .bind(i64::from(req.allow_all_users))
         .bind(i64::from(req.is_enabled))
         .bind(&now_str)
         .execute(self.pool())
@@ -106,13 +216,32 @@ impl Database {
             id,
             node_id,
             tag: req.tag.trim().to_owned(),
+            remark,
             protocol: req.protocol.trim().to_owned(),
             listen: req.listen.trim().to_owned(),
             port: req.port,
+            share_address_strategy: req.share_address_strategy.trim().to_owned(),
+            share_host_override: req
+                .share_host_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            sub_sort_order: req.sub_sort_order,
+            traffic_limit_bytes: req.traffic_limit_bytes,
+            traffic_used_bytes: 0,
+            traffic_reset_strategy: req.traffic_reset_strategy.trim().to_owned(),
+            expire_at: req.expire_at,
             settings_json: req.settings_json.clone(),
             tls_json: req.tls_json.clone(),
             transport_json: req.transport_json.clone(),
             sniff_enabled: req.sniff_enabled,
+            sniff_override_destination: req.sniff_override_destination,
+            sniff_protocols_json: req.sniff_protocols_json.clone(),
+            sockopt_json: req.sockopt_json.clone(),
+            finalmask_json: req.finalmask_json.clone(),
+            fallbacks_json: req.fallbacks_json.clone(),
+            allow_all_users: req.allow_all_users,
             is_enabled: req.is_enabled,
             created_at: now,
             updated_at: now,
@@ -125,19 +254,42 @@ impl Database {
         req: &UpsertInboundRequest,
     ) -> Result<bool, DbError> {
         let now = Utc::now().to_rfc3339();
+        let expire_str = req.expire_at.map(|dt| dt.to_rfc3339());
+        let remark = if req.remark.trim().is_empty() {
+            req.tag.trim().to_owned()
+        } else {
+            req.remark.trim().to_owned()
+        };
         let res = sqlx::query(
-            "UPDATE inbounds SET tag = ?1, protocol = ?2, listen = ?3, port = ?4, \
-             settings_json = ?5, tls_json = ?6, transport_json = ?7, sniff_enabled = ?8, \
-             is_enabled = ?9, updated_at = ?10 WHERE id = ?11",
+            "UPDATE inbounds SET tag = ?1, remark = ?2, protocol = ?3, listen = ?4, port = ?5, \
+             share_address_strategy = ?6, share_host_override = ?7, sub_sort_order = ?8, \
+             traffic_limit_bytes = ?9, traffic_reset_strategy = ?10, expire_at = ?11, \
+             settings_json = ?12, tls_json = ?13, transport_json = ?14, sniff_enabled = ?15, \
+             sniff_override_destination = ?16, sniff_protocols_json = ?17, sockopt_json = ?18, \
+             finalmask_json = ?19, fallbacks_json = ?20, allow_all_users = ?21, is_enabled = ?22, \
+             updated_at = ?23 WHERE id = ?24",
         )
         .bind(req.tag.trim())
+        .bind(&remark)
         .bind(req.protocol.trim())
         .bind(req.listen.trim())
         .bind(i64::from(req.port))
+        .bind(req.share_address_strategy.trim())
+        .bind(req.share_host_override.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(i64::from(req.sub_sort_order))
+        .bind(req.traffic_limit_bytes)
+        .bind(req.traffic_reset_strategy.trim())
+        .bind(expire_str.as_deref())
         .bind(&req.settings_json)
         .bind(&req.tls_json)
         .bind(&req.transport_json)
         .bind(i64::from(req.sniff_enabled))
+        .bind(i64::from(req.sniff_override_destination))
+        .bind(&req.sniff_protocols_json)
+        .bind(&req.sockopt_json)
+        .bind(&req.finalmask_json)
+        .bind(&req.fallbacks_json)
+        .bind(i64::from(req.allow_all_users))
         .bind(i64::from(req.is_enabled))
         .bind(&now)
         .bind(id.to_string())
@@ -480,22 +632,47 @@ fn parse_inbound_row(row: &sqlx::sqlite::SqliteRow) -> Result<InboundRecord, DbE
     let id_str: String = row.try_get("id")?;
     let node_str: String = row.try_get("node_id")?;
     let port_i: i64 = row.try_get("port")?;
+    let sort_i: i64 = row.try_get("sub_sort_order")?;
     let sniff_i: i64 = row.try_get("sniff_enabled")?;
+    let sniff_ov_i: i64 = row.try_get("sniff_override_destination")?;
+    let allow_all_i: i64 = row.try_get("allow_all_users")?;
     let enabled_i: i64 = row.try_get("is_enabled")?;
+    let expire_str: Option<String> = row.try_get("expire_at")?;
     let created_str: String = row.try_get("created_at")?;
     let updated_str: String = row.try_get("updated_at")?;
+    let tag: String = row.try_get("tag")?;
+    let raw_remark: String = row.try_get("remark")?;
+    let remark = if raw_remark.trim().is_empty() {
+        tag.clone()
+    } else {
+        raw_remark
+    };
 
     Ok(InboundRecord {
         id: parse_uuid(&id_str)?,
         node_id: parse_uuid(&node_str)?,
-        tag: row.try_get("tag")?,
+        tag,
+        remark,
         protocol: row.try_get("protocol")?,
         listen: row.try_get("listen")?,
         port: u16::try_from(port_i).unwrap_or(443),
+        share_address_strategy: row.try_get("share_address_strategy")?,
+        share_host_override: row.try_get("share_host_override")?,
+        sub_sort_order: i32::try_from(sort_i).unwrap_or(1),
+        traffic_limit_bytes: row.try_get("traffic_limit_bytes")?,
+        traffic_used_bytes: row.try_get("traffic_used_bytes")?,
+        traffic_reset_strategy: row.try_get("traffic_reset_strategy")?,
+        expire_at: expire_str.as_deref().map(parse_dt).transpose()?,
         settings_json: row.try_get("settings_json")?,
         tls_json: row.try_get("tls_json")?,
         transport_json: row.try_get("transport_json")?,
         sniff_enabled: sniff_i != 0,
+        sniff_override_destination: sniff_ov_i != 0,
+        sniff_protocols_json: row.try_get("sniff_protocols_json")?,
+        sockopt_json: row.try_get("sockopt_json")?,
+        finalmask_json: row.try_get("finalmask_json")?,
+        fallbacks_json: row.try_get("fallbacks_json")?,
+        allow_all_users: allow_all_i != 0,
         is_enabled: enabled_i != 0,
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,

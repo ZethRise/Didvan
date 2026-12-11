@@ -224,24 +224,85 @@ export const api = {
   zurvanRestart: () => apiFetch<ZurvanStatusResponse>("/zurvan/restart", { method: "POST" }),
   zurvanDoctor: () => apiFetch<CliCommandOutput>("/zurvan/doctor"),
   zurvanKeygen: () => apiFetch<CliCommandOutput>("/zurvan/keygen", { method: "POST" }),
+  zurvanKeygenStructured: (kind = "all") =>
+    apiFetch<StructuredKeygenResponse>(
+      `/zurvan/keygen/structured?kind=${encodeURIComponent(kind)}`,
+      { method: "POST" },
+    ),
   zurvanRealityCheck: (target: string) =>
     apiFetch<CliCommandOutput>("/zurvan/reality-check", {
       method: "POST",
       body: JSON.stringify({ target }),
     }),
+  zurvanConnections: () => apiFetch<ActiveConnectionView[]>("/zurvan/connections"),
+  zurvanKillSession: (id: number) =>
+    apiFetch<void>(`/zurvan/sessions/${id}`, { method: "DELETE" }),
+  zurvanSelectors: () => apiFetch<SelectorEntry[]>("/zurvan/selectors"),
+  zurvanSwitchSelector: (group: string, target: string) =>
+    apiFetch<void>(`/zurvan/selectors/${encodeURIComponent(group)}`, {
+      method: "PUT",
+      body: JSON.stringify({ target }),
+    }),
+  listPasskeys: () => apiFetch<PasskeyCredentialView[]>("/auth/passkeys"),
+  createPasskey: (req: { credential_id: string; public_key_b64: string; label: string }) =>
+    apiFetch<PasskeyCredentialView>("/auth/passkeys", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+  deletePasskey: (id: string) => apiFetch<void>(`/auth/passkeys/${id}`, { method: "DELETE" }),
 };
+
+export interface StructuredKeygenResponse {
+  uuid: string | null;
+  x25519_private: string | null;
+  x25519_public: string | null;
+  wg_private: string | null;
+  wg_public: string | null;
+  reality_short_id: string | null;
+  vless_decryption: string | null;
+  vless_encryption: string | null;
+  vless_xorpub_dec: string | null;
+  vless_xorpub_enc: string | null;
+  ss2022_128_psk: string | null;
+  ss2022_256_psk: string | null;
+  dnstt_private: string | null;
+  dnstt_public: string | null;
+  raw_stdout: string;
+}
+
+export interface InboundPreviewResponse {
+  zurvan_toml: string;
+  sample_share_uri: string;
+  warnings: string[];
+  valid: boolean;
+  validation_error: string | null;
+}
 
 export interface InboundRecord {
   id: string;
   node_id: string;
   tag: string;
+  remark: string;
   protocol: string;
   listen: string;
   port: number;
+  share_address_strategy: string;
+  share_host_override: string | null;
+  sub_sort_order: number;
+  traffic_limit_bytes: number;
+  traffic_used_bytes: number;
+  traffic_reset_strategy: string;
+  expire_at: string | null;
   settings_json: string;
   tls_json: string;
   transport_json: string;
   sniff_enabled: boolean;
+  sniff_override_destination: boolean;
+  sniff_protocols_json: string;
+  sockopt_json: string;
+  finalmask_json: string;
+  fallbacks_json: string;
+  allow_all_users: boolean;
   is_enabled: boolean;
   created_at: string;
   updated_at: string;
@@ -249,13 +310,26 @@ export interface InboundRecord {
 
 export interface UpsertInboundRequest {
   tag: string;
+  remark?: string;
   protocol: string;
   listen: string;
   port: number;
+  share_address_strategy?: string;
+  share_host_override?: string | null;
+  sub_sort_order?: number;
+  traffic_limit_bytes?: number;
+  traffic_reset_strategy?: string;
+  expire_at?: string | null;
   settings_json: string;
   tls_json: string;
   transport_json: string;
   sniff_enabled: boolean;
+  sniff_override_destination?: boolean;
+  sniff_protocols_json?: string;
+  sockopt_json?: string;
+  finalmask_json?: string;
+  fallbacks_json?: string;
+  allow_all_users?: boolean;
   is_enabled: boolean;
 }
 
@@ -383,6 +457,11 @@ export const proxyApi = {
   updateInbound: (id: string, req: UpsertInboundRequest) =>
     apiFetch<void>(`/inbounds/${id}`, { method: "PUT", body: JSON.stringify(req) }),
   deleteInbound: (id: string) => apiFetch<void>(`/inbounds/${id}`, { method: "DELETE" }),
+  previewInbound: (req: UpsertInboundRequest) =>
+    apiFetch<InboundPreviewResponse>("/inbounds/preview", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
 
   listOutbounds: () => apiFetch<OutboundRecord[]>("/outbounds"),
   createOutbound: (req: UpsertOutboundRequest) =>
@@ -516,6 +595,39 @@ export interface FirewallBanRecord {
   created_at: string;
 }
 
+export interface ActiveConnectionView {
+  id: number;
+  inbound: string;
+  destination: string;
+  upload: number;
+  download: number;
+}
+
+export interface SelectorEntry {
+  group: string;
+  current: string;
+}
+
+export interface TrafficRollupPoint {
+  bucket_ts: string;
+  bytes_up: number;
+  bytes_down: number;
+}
+
+export interface PasskeyCredentialView {
+  id: string;
+  credential_id: string;
+  label: string;
+  sign_count: number;
+  created_at: string;
+}
+
+export interface FirewallApplyResponse {
+  applied: boolean;
+  message: string;
+  rules_preview: string;
+}
+
 export interface NftablesPreviewResponse {
   script: string;
   port_count: number;
@@ -533,8 +645,28 @@ export const opsApi = {
     reset_strategy: string;
     inbound_ids?: string[];
   }) => apiFetch<UserRecord>("/users", { method: "POST", body: JSON.stringify(req) }),
+  updateUser: (
+    id: string,
+    req: {
+      email?: string | null;
+      status?: string | null;
+      traffic_limit_gb?: number | null;
+      expire_days?: number | null;
+      ip_limit?: number | null;
+      reset_strategy?: string | null;
+      inbound_ids?: string[] | null;
+      rotate_token?: boolean;
+    },
+  ) => apiFetch<UserRecord>(`/users/${id}`, { method: "PUT", body: JSON.stringify(req) }),
+  userBindings: (id: string) => apiFetch<string[]>(`/users/${id}/bindings`),
   bulkUserAction: (ids: string[], action: string) =>
     apiFetch<void>("/users/bulk", { method: "POST", body: JSON.stringify({ ids, action }) }),
+  trafficRollups: (entityType = "user", resolution = "hourly", limit = 24) =>
+    apiFetch<TrafficRollupPoint[]>(
+      `/traffic/rollups?entity_type=${encodeURIComponent(entityType)}&resolution=${encodeURIComponent(resolution)}&limit=${limit}`,
+    ),
+  applyFirewall: () =>
+    apiFetch<FirewallApplyResponse>("/firewall/apply", { method: "POST" }),
 
   listPresets: () => apiFetch<PlanPresetRecord[]>("/presets"),
   createPreset: (req: {

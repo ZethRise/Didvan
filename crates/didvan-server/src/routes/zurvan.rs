@@ -1,10 +1,20 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use didvan_shared::{
-    AdminRole, AlertSeverity, CliCommandOutput, ConfigRevisionEntry, RealityCheckRequest,
+    ActiveConnectionView, AdminRole, AlertSeverity, CliCommandOutput, ConfigRevisionEntry,
+    RealityCheckRequest, SelectorEntry, StructuredKeygenResponse, SwitchSelectorRequest,
     ZurvanDynamicUser, ZurvanReloadRequest, ZurvanStatsResponse, ZurvanStatusResponse,
 };
+use rand::RngCore;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct KeygenQuery {
+    pub kind: Option<String>,
+}
 
 use crate::auth::AuthContext;
 use crate::config_gen::bootstrap_default_zurvan_toml;
@@ -147,15 +157,18 @@ pub async fn hot_reload(
         .await
         .map_err(|e| ApiError::Internal(format!("failed to persist config: {e}")))?;
 
-    let _ = state.zurvan.supervisor.restart().await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-    let generation = state
-        .zurvan
-        .api
-        .health()
-        .await
-        .map_or(1_i64, |h| i64::try_from(h.generation).unwrap_or(1));
+    let generation = if let Ok(generation) = state.zurvan.api.trigger_reload(&req.config_toml).await {
+        i64::try_from(generation).unwrap_or(1)
+    } else {
+        let _ = state.zurvan.supervisor.restart().await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        state
+            .zurvan
+            .api
+            .health()
+            .await
+            .map_or(1_i64, |h| i64::try_from(h.generation).unwrap_or(1))
+    };
     let summary = req
         .summary
         .unwrap_or_else(|| "Hot reload via Didvan".to_owned());
@@ -188,6 +201,107 @@ pub async fn keygen(
     auth.require_role(AdminRole::Reseller)?;
     let out = state.zurvan.cli.keygen().await?;
     Ok(Json(out))
+}
+
+pub async fn keygen_structured(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<KeygenQuery>,
+) -> Result<Json<StructuredKeygenResponse>, ApiError> {
+    auth.require_role(AdminRole::Reseller)?;
+    let kind = query.kind.as_deref().unwrap_or("all");
+    let mut resp = StructuredKeygenResponse {
+        uuid: None,
+        x25519_private: None,
+        x25519_public: None,
+        wg_private: None,
+        wg_public: None,
+        reality_short_id: None,
+        vless_decryption: None,
+        vless_encryption: None,
+        vless_xorpub_dec: None,
+        vless_xorpub_enc: None,
+        ss2022_128_psk: None,
+        ss2022_256_psk: None,
+        dnstt_private: None,
+        dnstt_public: None,
+        raw_stdout: String::new(),
+    };
+
+    if state.zurvan.cli.is_available()
+        && let Ok(out) = state.zurvan.cli.keygen_kind(kind).await
+    {
+        resp.raw_stdout.clone_from(&out.stdout);
+        for raw_line in out.stdout.lines() {
+            let Some((k, v)) = raw_line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "uuid" => resp.uuid = Some(val),
+                "x25519_private" => resp.x25519_private = Some(val),
+                "x25519_public" => resp.x25519_public = Some(val),
+                "wg_private" => resp.wg_private = Some(val),
+                "wg_public" => resp.wg_public = Some(val),
+                "reality_short_id" => resp.reality_short_id = Some(val),
+                "vless_decryption" => resp.vless_decryption = Some(val),
+                "vless_encryption" => resp.vless_encryption = Some(val),
+                "vless_xorpub_dec" => resp.vless_xorpub_dec = Some(val),
+                "vless_xorpub_enc" => resp.vless_xorpub_enc = Some(val),
+                "ss2022_128_psk" => resp.ss2022_128_psk = Some(val),
+                "ss2022_256_psk" => resp.ss2022_256_psk = Some(val),
+                "dnstt_private" => resp.dnstt_private = Some(val),
+                "dnstt_public" => resp.dnstt_public = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    if resp.uuid.is_none() {
+        resp.uuid = Some(uuid::Uuid::new_v4().to_string());
+    }
+    if resp.reality_short_id.is_none() {
+        let mut sid = [0_u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut sid);
+        resp.reality_short_id = Some(data_encoding::HEXLOWER.encode(&sid));
+    }
+    if resp.ss2022_128_psk.is_none() {
+        let mut k16 = [0_u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut k16);
+        resp.ss2022_128_psk = Some(STANDARD.encode(k16));
+    }
+    if resp.ss2022_256_psk.is_none() {
+        let mut k32 = [0_u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut k32);
+        resp.ss2022_256_psk = Some(STANDARD.encode(k32));
+    }
+    if resp.vless_decryption.is_none()
+        && let (Some(priv_k), Some(pub_k)) =
+            (resp.x25519_private.as_deref(), resp.x25519_public.as_deref())
+    {
+        resp.vless_decryption = Some(format!("mlkem768x25519plus.native.600s.{priv_k}"));
+        resp.vless_encryption = Some(format!("mlkem768x25519plus.native.0rtt.{pub_k}"));
+        resp.vless_xorpub_dec = Some(format!("mlkem768x25519plus.xorpub.600s.{priv_k}"));
+        resp.vless_xorpub_enc = Some(format!("mlkem768x25519plus.xorpub.0rtt.{pub_k}"));
+    }
+    if resp.vless_decryption.is_none() {
+        let mut raw_priv = [0_u8; 32];
+        let mut raw_pub = [0_u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut raw_priv);
+        rand::rngs::OsRng.fill_bytes(&mut raw_pub);
+        let p1 = URL_SAFE_NO_PAD.encode(raw_priv);
+        let p2 = URL_SAFE_NO_PAD.encode(raw_pub);
+        resp.vless_decryption = Some(format!("mlkem768x25519plus.native.600s.{p1}"));
+        resp.vless_encryption = Some(format!("mlkem768x25519plus.native.0rtt.{p2}"));
+        resp.vless_xorpub_dec = Some(format!("mlkem768x25519plus.xorpub.600s.{p1}"));
+        resp.vless_xorpub_enc = Some(format!("mlkem768x25519plus.xorpub.0rtt.{p2}"));
+    }
+
+    Ok(Json(resp))
 }
 
 pub async fn reality_check(
@@ -255,6 +369,75 @@ pub async fn kill_session(
 ) -> Result<StatusCode, ApiError> {
     auth.require_role(AdminRole::Admin)?;
     state.zurvan.api.kill_session(session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_connections(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+) -> Result<Json<Vec<ActiveConnectionView>>, ApiError> {
+    let env = state.zurvan.api.list_connections().await;
+    let items = match env {
+        Ok(e) => e
+            .connections
+            .into_iter()
+            .filter_map(|v| {
+                Some(ActiveConnectionView {
+                    id: v.get("id")?.as_u64()?,
+                    inbound: v
+                        .get("inbound")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    destination: v
+                        .get("destination")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    upload: v
+                        .get("upload")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    download: v
+                        .get("download")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    Ok(Json(items))
+}
+
+pub async fn list_selectors(
+    State(state): State<AppState>,
+    _auth: AuthContext,
+) -> Result<Json<Vec<SelectorEntry>>, ApiError> {
+    let items = state
+        .zurvan
+        .api
+        .list_selectors()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(group, current)| SelectorEntry { group, current })
+        .collect();
+    Ok(Json(items))
+}
+
+pub async fn switch_selector(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(group): Path<String>,
+    Json(req): Json<SwitchSelectorRequest>,
+) -> Result<StatusCode, ApiError> {
+    auth.require_role(AdminRole::Admin)?;
+    state
+        .zurvan
+        .api
+        .switch_selector(&group, req.target.trim())
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

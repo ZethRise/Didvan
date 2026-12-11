@@ -23,6 +23,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/auth/2fa/enroll", post(auth::totp_enroll))
         .route("/auth/2fa/verify", post(auth::totp_verify))
         .route("/auth/2fa/disable", post(auth::totp_disable))
+        .route(
+            "/auth/passkeys",
+            get(auth::list_passkeys).post(auth::create_passkey),
+        )
+        .route("/auth/passkeys/{id}", delete(auth::delete_passkey))
         .route("/admins", get(auth::list_admins).post(auth::create_admin))
         .route("/admins/{id}", delete(auth::delete_admin))
         .route("/audit-logs", get(auth::list_audit_logs))
@@ -33,6 +38,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/zurvan/reload", post(zurvan::hot_reload))
         .route("/zurvan/doctor", get(zurvan::doctor))
         .route("/zurvan/keygen", post(zurvan::keygen))
+        .route("/zurvan/keygen/structured", post(zurvan::keygen_structured))
         .route("/zurvan/reality-check", post(zurvan::reality_check))
         .route(
             "/zurvan/users",
@@ -40,12 +46,16 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/zurvan/users/{id}", delete(zurvan::remove_user))
         .route("/zurvan/stats", get(zurvan::stats))
+        .route("/zurvan/connections", get(zurvan::list_connections))
+        .route("/zurvan/selectors", get(zurvan::list_selectors))
+        .route("/zurvan/selectors/{group}", put(zurvan::switch_selector))
         .route("/zurvan/sessions/{id}", delete(zurvan::kill_session))
         .route("/zurvan/revisions", get(zurvan::list_revisions))
         .route(
             "/inbounds",
             get(proxy::list_inbounds).post(proxy::create_inbound),
         )
+        .route("/inbounds/preview", post(proxy::preview_inbound))
         .route(
             "/inbounds/{id}",
             put(proxy::update_inbound).delete(proxy::delete_inbound),
@@ -91,7 +101,10 @@ pub fn api_router() -> Router<AppState> {
             get(subscriptions::public_portal_data),
         )
         .route("/users", get(ops::list_users).post(ops::create_user))
+        .route("/users/{id}", put(ops::update_user))
+        .route("/users/{id}/bindings", get(ops::user_inbound_bindings))
         .route("/users/bulk", post(ops::bulk_user_action))
+        .route("/traffic/rollups", get(ops::traffic_rollups))
         .route("/presets", get(ops::list_presets).post(ops::create_preset))
         .route("/presets/{id}", delete(ops::delete_preset))
         .route(
@@ -113,6 +126,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/nodes", get(ops::list_nodes).post(ops::create_node))
         .route("/nodes/{id}", delete(ops::delete_node))
         .route("/agent/heartbeat", post(ops::agent_heartbeat))
+        .route("/agent/sync", get(ops::agent_sync))
         .route("/diagnostics/route-trace", post(ops::trace_route))
         .route(
             "/firewall/bans",
@@ -120,6 +134,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/firewall/bans/{id}", delete(ops::delete_firewall_ban))
         .route("/firewall/nftables-preview", get(ops::nftables_preview))
+        .route("/firewall/apply", post(ops::apply_firewall))
         .route(
             "/system/settings",
             get(system::get_panel_settings).put(system::update_panel_settings),

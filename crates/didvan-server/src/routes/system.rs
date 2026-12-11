@@ -191,15 +191,12 @@ pub async fn migrate_panel(
                 .unwrap_or(443);
 
             let upsert = UpsertInboundRequest {
+                remark: tag.clone(),
                 tag,
                 protocol,
-                listen: "0.0.0.0".to_owned(),
                 port,
-                settings_json: "{}".to_owned(),
-                tls_json: "{}".to_owned(),
-                transport_json: "{}".to_owned(),
-                sniff_enabled: true,
                 is_enabled: false,
+                ..UpsertInboundRequest::default()
             };
             if state.db.create_inbound(node_id, &upsert).await.is_ok() {
                 imported_inbounds += 1;
@@ -805,6 +802,7 @@ pub async fn restore_backup(
                     .get("is_enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+                ..UpsertInboundRequest::default()
             };
             if state.db.create_inbound(node_id, &upsert).await.is_ok() {
                 restored_inbounds += 1;
@@ -1091,6 +1089,29 @@ async fn run_scheduled_backup(
         .insert_backup_snapshot(&filename, size_bytes, &sha256, "scheduled")
         .await
         .map_err(|e| e.to_string())?;
+
+    let endpoint = sched.s3_endpoint.trim();
+    let bucket = sched.s3_bucket.trim();
+    if (endpoint.starts_with("https://") || endpoint.starts_with("http://")) && !bucket.is_empty() {
+        let upload_url = format!(
+            "{}/{}/{}",
+            endpoint.trim_end_matches('/'),
+            bucket.trim_matches('/'),
+            filename
+        );
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+        {
+            let _ = client
+                .put(&upload_url)
+                .header("content-type", "application/json")
+                .header("x-didvan-sha256", &sha256)
+                .body(encrypted.clone())
+                .send()
+                .await;
+        }
+    }
 
     let keep = usize::try_from(sched.retention_count.max(1)).unwrap_or(14);
     if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {

@@ -534,3 +534,45 @@ pub async fn list_audit_logs(
     let logs = state.db.list_audit_logs(limit).await?;
     Ok(Json(logs))
 }
+
+pub async fn list_passkeys(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<Vec<didvan_shared::PasskeyCredentialView>>, ApiError> {
+    let items = state.db.list_passkeys(auth.admin.id).await?;
+    Ok(Json(items))
+}
+
+pub async fn create_passkey(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<didvan_shared::CreatePasskeyRequest>,
+) -> Result<(StatusCode, Json<didvan_shared::PasskeyCredentialView>), ApiError> {
+    use base64::Engine;
+    let cred_id = req.credential_id.trim();
+    let label = req.label.trim();
+    if cred_id.is_empty() || label.is_empty() {
+        return Err(ApiError::BadRequest(
+            "credential_id and label are required".to_owned(),
+        ));
+    }
+    let pk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.public_key_b64.trim())
+        .map_err(|_| ApiError::BadRequest("invalid base64 public_key_b64".to_owned()))?;
+    let created = state
+        .db
+        .create_passkey(auth.admin.id, cred_id, &pk_bytes, label)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn delete_passkey(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    if !state.db.delete_passkey(auth.admin.id, id).await? {
+        return Err(ApiError::NotFound("passkey not found".to_owned()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

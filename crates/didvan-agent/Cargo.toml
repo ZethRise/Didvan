@@ -13,6 +13,7 @@ clap.workspace = true
 didvan-shared.workspace = true
 didvan-zurvan.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
 tracing.workspace = true
