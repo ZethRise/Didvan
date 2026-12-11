@@ -745,6 +745,32 @@ impl Database {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn update_node_geo(
+        &self,
+        id: Uuid,
+        address: Option<&str>,
+        country_code: Option<&str>,
+        lat: Option<f64>,
+        lon: Option<f64>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE nodes SET \
+             address = COALESCE(?1, address), \
+             country_code = COALESCE(?2, country_code), \
+             lat = COALESCE(?3, lat), \
+             lon = COALESCE(?4, lon) \
+             WHERE id = ?5",
+        )
+        .bind(address)
+        .bind(country_code)
+        .bind(lat)
+        .bind(lon)
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     pub async fn list_firewall_bans(&self) -> Result<Vec<FirewallBanRecord>, DbError> {
         let rows = sqlx::query(
             "SELECT id, ip_address, reason, expires_at, created_at FROM firewall_bans ORDER BY created_at DESC",

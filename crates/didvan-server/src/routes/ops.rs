@@ -1,4 +1,8 @@
+use std::collections::HashMap;
 use std::fmt::Write;
+use std::net::IpAddr;
+use std::sync::OnceLock;
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -16,6 +20,7 @@ use didvan_shared::{
 use serde::Deserialize;
 use serde_json::Value;
 use sysinfo::System;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::accounting::dispatch_notification;
@@ -249,21 +254,180 @@ pub async fn test_notification_channel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize)]
+struct GeoIpApiResponse {
+    status: String,
+    query: Option<String>,
+    #[serde(rename = "countryCode")]
+    country_code: Option<String>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+}
+
+struct GeoIpInfo {
+    ip: String,
+    country_code: String,
+    lat: f64,
+    lon: f64,
+}
+
+fn geoip_cooldown_map() -> &'static Mutex<HashMap<Uuid, Instant>> {
+    static COOLDOWN: OnceLock<Mutex<HashMap<Uuid, Instant>>> = OnceLock::new();
+    COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_non_public_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+        };
+    }
+    false
+}
+
+async fn lookup_geoip(target: Option<&str>) -> Option<GeoIpInfo> {
+    let client = reqwest::Client::builder()
+        .timeout(StdDuration::from_secs(3))
+        .build()
+        .ok()?;
+    let url = match target.map(str::trim).filter(|s| !s.is_empty() && !is_non_public_host(s)) {
+        Some(host) => format!("http://ip-api.com/json/{host}?fields=status,query,countryCode,lat,lon"),
+        None => "http://ip-api.com/json/?fields=status,query,countryCode,lat,lon".to_owned(),
+    };
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: GeoIpApiResponse = resp.json().await.ok()?;
+    if body.status != "success" {
+        return None;
+    }
+    let ip = body.query?.trim().to_owned();
+    let cc = body.country_code?.trim().to_ascii_uppercase();
+    if ip.is_empty() || cc.len() != 2 {
+        return None;
+    }
+    Some(GeoIpInfo {
+        ip,
+        country_code: cc,
+        lat: body.lat?,
+        lon: body.lon?,
+    })
+}
+
 pub async fn list_nodes(
     State(state): State<AppState>,
     _auth: AuthContext,
 ) -> Result<Json<Vec<NodeRecord>>, ApiError> {
-    Ok(Json(state.db.list_nodes().await?))
+    let mut nodes = state.db.list_nodes().await?;
+    let tls_host = std::env::var("DIDVAN_TLS_HOST")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !is_non_public_host(s));
+
+    for node in &mut nodes {
+        let needs_ip = node.is_local && is_non_public_host(&node.address);
+        let needs_geo = node.country_code.as_deref().map_or("", str::trim).is_empty()
+            || node.lat.is_none()
+            || node.lon.is_none();
+        if !needs_ip && !needs_geo {
+            continue;
+        }
+        {
+            let cooldown = geoip_cooldown_map().lock().await;
+            if let Some(last_attempt) = cooldown.get(&node.id)
+                && last_attempt.elapsed() < StdDuration::from_secs(300)
+            {
+                continue;
+            }
+        }
+        let target = if node.is_local {
+            if is_non_public_host(&node.address) {
+                tls_host.as_deref()
+            } else {
+                Some(node.address.as_str())
+            }
+        } else {
+            Some(node.address.as_str())
+        };
+        if let Some(info) = lookup_geoip(target).await {
+            let updated_addr = if needs_ip { Some(info.ip.as_str()) } else { None };
+            let _ = state
+                .db
+                .update_node_geo(
+                    node.id,
+                    updated_addr,
+                    Some(&info.country_code),
+                    Some(info.lat),
+                    Some(info.lon),
+                )
+                .await;
+            if needs_ip {
+                node.address = info.ip;
+            }
+            node.country_code = Some(info.country_code);
+            node.lat = Some(info.lat);
+            node.lon = Some(info.lon);
+        } else {
+            let mut cooldown = geoip_cooldown_map().lock().await;
+            cooldown.insert(node.id, Instant::now());
+            if needs_ip && let Some(host) = tls_host.as_deref() {
+                let _ = state
+                    .db
+                    .update_node_geo(node.id, Some(host), None, None, None)
+                    .await;
+                host.clone_into(&mut node.address);
+            }
+        }
+    }
+    Ok(Json(nodes))
 }
 
 pub async fn create_node(
     State(state): State<AppState>,
     auth: AuthContext,
-    Json(req): Json<CreateNodeRequest>,
+    Json(mut req): Json<CreateNodeRequest>,
 ) -> Result<(StatusCode, Json<NodeRecord>), ApiError> {
     auth.require_role(AdminRole::Admin)?;
     if req.name.trim().is_empty() || req.address.trim().is_empty() {
         return Err(ApiError::BadRequest("node name and address are required".to_owned()));
+    }
+    let missing_cc = req
+        .country_code
+        .as_deref()
+        .map_or("", str::trim)
+        .is_empty();
+    if (missing_cc || req.lat.is_none() || req.lon.is_none())
+        && let Some(info) = lookup_geoip(Some(req.address.trim())).await
+    {
+        if missing_cc {
+            req.country_code = Some(info.country_code);
+        }
+        if req.lat.is_none() {
+            req.lat = Some(info.lat);
+        }
+        if req.lon.is_none() {
+            req.lon = Some(info.lon);
+        }
+    }
+    if let Some(cc) = req.country_code.as_mut() {
+        let normalized = cc.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            req.country_code = None;
+        } else {
+            *cc = normalized;
+        }
     }
     let created = state.db.create_node(&req).await?;
     state.events.publish_alert(

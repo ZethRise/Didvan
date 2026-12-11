@@ -1,23 +1,35 @@
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useQuery } from "@tanstack/react-query";
 import createGlobe from "cobe";
-import { Globe2, Plus, Server, Trash2 } from "lucide-react";
+import { Globe2, MapPin, Plus, Server, Trash2 } from "lucide-react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
+import { CountryFlag, getCountryName } from "@/components/ui/country-flag";
 import { CopyableField } from "@/components/ui/origin-inputs";
 import { Badge, Button, Card, InlineAlert, Input } from "@/components/ui/primitives";
 import { AppSelect } from "@/components/ui/select";
 import { opsApi } from "@/lib/api";
 import { STAGGER_CONTAINER, STAGGER_ITEM } from "@/lib/motion";
+import { formatLabel } from "@/lib/utils";
 
-const CITY_PRESETS = [
-  { label: "Frankfurt (DE)", cc: "DE", lat: 50.11, lon: 8.68 },
-  { label: "Amsterdam (NL)", cc: "NL", lat: 52.37, lon: 4.89 },
-  { label: "Istanbul (TR)", cc: "TR", lat: 41.01, lon: 28.97 },
-  { label: "Tokyo (JP)", cc: "JP", lat: 35.68, lon: 139.76 },
-  { label: "New York (US)", cc: "US", lat: 40.71, lon: -74.0 },
-  { label: "Singapore (SG)", cc: "SG", lat: 1.35, lon: 103.82 },
+const CITY_PRESETS: Array<{
+  label: string;
+  cc: string | null;
+  lat: number | null;
+  lon: number | null;
+}> = [
+  { label: "Auto-Detect From IP", cc: null, lat: null, lon: null },
+  { label: "Helsinki (Finland)", cc: "FI", lat: 60.17, lon: 24.94 },
+  { label: "Frankfurt (Germany)", cc: "DE", lat: 50.11, lon: 8.68 },
+  { label: "Amsterdam (Netherlands)", cc: "NL", lat: 52.37, lon: 4.89 },
+  { label: "London (United Kingdom)", cc: "GB", lat: 51.51, lon: -0.13 },
+  { label: "Paris (France)", cc: "FR", lat: 48.86, lon: 2.35 },
+  { label: "Stockholm (Sweden)", cc: "SE", lat: 59.33, lon: 18.07 },
+  { label: "Istanbul (Turkey)", cc: "TR", lat: 41.01, lon: 28.97 },
+  { label: "Singapore (Singapore)", cc: "SG", lat: 1.35, lon: 103.82 },
+  { label: "Tokyo (Japan)", cc: "JP", lat: 35.68, lon: 139.76 },
+  { label: "New York (United States)", cc: "US", lat: 40.71, lon: -74.0 },
 ];
 
 export function NodesPage() {
@@ -179,41 +191,64 @@ export function NodesPage() {
             Registered Nodes
           </div>
           <div ref={listRef} className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {(nodes ?? []).map((n) => (
-              <div
-                key={n.id}
-                className="flex items-center justify-between gap-3 rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3 hover-lift"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-[#FDFDFD]">{n.name}</span>
-                    <Badge tone={n.status === "online" ? "blue" : "orange"}>{n.status}</Badge>
-                    {n.country_code && (
-                      <Badge tone="grey" className="font-mono">
-                        {n.country_code}
-                      </Badge>
-                    )}
+            {(nodes ?? []).map((n) => {
+              const regionName = getCountryName(n.country_code);
+              return (
+                <div
+                  key={n.id}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-[#6E6E6E]/25 bg-[#161616] px-4 py-3.5 hover-lift"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <CountryFlag code={n.country_code} size="lg" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-[#FDFDFD] truncate">
+                          {n.name}
+                        </span>
+                        <Badge tone={n.status === "online" ? "blue" : "orange"}>
+                          {formatLabel(n.status)}
+                        </Badge>
+                        {n.is_local && <Badge tone="grey">Primary</Badge>}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs">
+                        <span className="font-mono text-[#FDFDFD]/85">
+                          {n.address}:{n.api_port}
+                        </span>
+                        {regionName && (
+                          <span className="inline-flex items-center gap-1 text-[#FDFDFD]/75">
+                            <MapPin className="h-3 w-3 text-[#007BB5] shrink-0" strokeWidth={2} />
+                            <span>{regionName}</span>
+                            {n.country_code && (
+                              <span className="font-mono text-[#6E6E6E]">
+                                ({n.country_code.toUpperCase()})
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        {n.last_seen_at && (
+                          <span className="font-mono text-[#6E6E6E]">
+                            · {new Date(n.last_seen_at).toLocaleTimeString()}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="text-xs font-mono text-[#6E6E6E]">
-                    {n.address}:{n.api_port}
-                    {n.last_seen_at ? ` · seen ${new Date(n.last_seen_at).toLocaleTimeString()}` : ""}
-                  </div>
+                  {!n.is_local && (
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      onClick={async () => {
+                        await opsApi.deleteNode(n.id);
+                        toast.success(`Removed node '${n.name}'`);
+                        void refetch();
+                      }}
+                    >
+                      <Trash2 className="h-4 w-4 text-[#F08700]" />
+                    </Button>
+                  )}
                 </div>
-                {!n.is_local && (
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    onClick={async () => {
-                      await opsApi.deleteNode(n.id);
-                      toast.success(`Removed node '${n.name}'`);
-                      void refetch();
-                    }}
-                  >
-                    <Trash2 className="h-4 w-4 text-[#F08700]" />
-                  </Button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </Card>
       </motion.div>
