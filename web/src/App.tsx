@@ -125,18 +125,32 @@ function PageSkeleton() {
 }
 
 function RootLayout() {
-  const [cmdOpen, setCmdOpen] = useState(false);
   const rawPathname = useRouterState({ select: (s) => s.location.pathname });
   const pathname = stripBasePath(rawPathname);
 
-  if (pathname.startsWith("/portal/")) {
-    const token = pathname.slice("/portal/".length).split("/")[0] ?? "";
+  if (rawPathname.startsWith("/sub/")) {
+    const token = decodeURIComponent(rawPathname.slice("/sub/".length).split("/")[0] ?? "");
     return (
       <Suspense fallback={<PageSkeleton />}>
         <PublicPortalPage token={token} />
       </Suspense>
     );
   }
+
+  if (pathname.startsWith("/portal/")) {
+    const token = decodeURIComponent(pathname.slice("/portal/".length).split("/")[0] ?? "");
+    return (
+      <Suspense fallback={<PageSkeleton />}>
+        <PublicPortalPage token={token} />
+      </Suspense>
+    );
+  }
+
+  return <AuthenticatedLayout pathname={pathname} />;
+}
+
+function AuthenticatedLayout({ pathname }: { pathname: string }) {
+  const [cmdOpen, setCmdOpen] = useState(false);
 
   const { data: authStatus, isLoading, refetch } = useQuery({
     queryKey: ["auth-status"],
@@ -281,6 +295,7 @@ const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/set
 const apiKeysRoute = createRoute({ getParentRoute: () => rootRoute, path: "/api-keys", component: () => null });
 const apiDocsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/api-docs", component: () => null });
 const portalRoute = createRoute({ getParentRoute: () => rootRoute, path: "/portal/$token", component: () => null });
+const subRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sub/$token", component: () => null });
 const zurvanRoute = createRoute({ getParentRoute: () => rootRoute, path: "/zurvan", component: () => null });
 const securityRoute = createRoute({ getParentRoute: () => rootRoute, path: "/security", component: () => null });
 
@@ -299,6 +314,7 @@ const routeTree = rootRoute.addChildren([
   apiKeysRoute,
   apiDocsRoute,
   portalRoute,
+  subRoute,
   zurvanRoute,
   securityRoute,
 ]);
@@ -323,9 +339,14 @@ function RouterErrorFallback({ error }: { error: unknown }) {
   );
 }
 
+const isPublicSub =
+  typeof window !== "undefined" &&
+  (Boolean((window as Window & { __DIDVAN_PUBLIC_SUB__?: boolean }).__DIDVAN_PUBLIC_SUB__) ||
+    window.location.pathname.startsWith("/sub/"));
+
 const router = createRouter({
   routeTree,
-  basepath: getBasePath() || "/",
+  basepath: isPublicSub ? "/" : getBasePath() || "/",
   defaultErrorComponent: RouterErrorFallback,
 });
 

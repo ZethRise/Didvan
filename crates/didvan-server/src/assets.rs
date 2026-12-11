@@ -59,6 +59,43 @@ pub async fn serve_spa(State(state): State<AppState>, uri: Uri) -> impl IntoResp
         .into_response()
 }
 
+pub fn serve_public_sub_html() -> Response {
+    let Some(index) = FrontendAssets::get("index.html") else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Didvan frontend bundle not built; run `pnpm --dir web build`",
+        )
+            .into_response();
+    };
+    let raw = index.data.as_ref();
+    let bytes = match std::str::from_utf8(raw) {
+        Ok(html) => html
+            .replacen(
+                "<head>",
+                "<head>\n    <base href=\"/\" />\n    <script>window.__DIDVAN_PUBLIC_SUB__=true;</script>",
+                1,
+            )
+            .replace("src=\"./assets/", "src=\"/assets/")
+            .replace("href=\"./assets/", "href=\"/assets/")
+            .replace("href=\"./logo.png\"", "href=\"/logo.png\"")
+            .replace("href=\"./manifest.webmanifest\"", "href=\"/manifest.webmanifest\"")
+            .into_bytes(),
+        Err(_) => raw.to_vec(),
+    };
+    asset_response("index.html", bytes)
+}
+
+pub async fn serve_public_asset(uri: Uri) -> Response {
+    let candidate = uri.path().trim_start_matches('/');
+    if candidate.is_empty() || candidate == "index.html" {
+        return (StatusCode::NOT_FOUND, "Asset not found").into_response();
+    }
+    if let Some(file) = FrontendAssets::get(candidate) {
+        return asset_response(candidate, file.data.into_owned());
+    }
+    (StatusCode::NOT_FOUND, "Asset not found").into_response()
+}
+
 fn render_index_html(prefix: &str, raw: &[u8]) -> Vec<u8> {
     if prefix.is_empty() || prefix == "/" {
         return raw.to_vec();

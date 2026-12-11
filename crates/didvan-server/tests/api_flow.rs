@@ -557,3 +557,132 @@ async fn phases_25_to_30_api_keys_openapi_encrypted_backup_and_migrator() {
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(openapi_resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn public_sub_browser_and_client_negotiation_with_custom_panel_path() {
+    let db = Database::connect("sqlite::memory:").await.ok();
+    assert!(db.is_some());
+    let Some(db) = db else {
+        unreachable!()
+    };
+    let created = db
+        .create_subscription(
+            "alice",
+            None,
+            10 * 1024 * 1024 * 1024,
+            None,
+            3,
+            "tok_browser_test_123",
+            None,
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(created.sub_token, "tok_browser_test_123");
+
+    let vault = SecretVault::generate_random();
+    let (log_tx, _log_rx) = broadcast::channel(32);
+    let Ok(zurvan) = ZurvanBridge::new(
+        "/nonexistent/zurvan",
+        "/tmp/didvan-test-config.toml",
+        "http://127.0.0.1:19998",
+        None,
+        log_tx,
+    ) else {
+        unreachable!()
+    };
+    let state = AppState::new(
+        db,
+        vault,
+        zurvan,
+        EventBus::new(64),
+        "/secret-admin".to_owned(),
+        vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1))],
+        false,
+    );
+    let app = build_router(state);
+
+    let browser_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sub/tok_browser_test_123")
+                .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+                .header(
+                    header::USER_AGENT,
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                )
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(browser_resp.status(), StatusCode::OK);
+    let ct = browser_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/html"));
+    let html_bytes = axum::body::to_bytes(browser_resp.into_body(), usize::MAX)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let html = String::from_utf8_lossy(&html_bytes);
+    assert!(html.contains("__DIDVAN_PUBLIC_SUB__=true"));
+
+    let client_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sub/tok_browser_test_123")
+                .header(header::ACCEPT, "*/*")
+                .header(header::USER_AGENT, "v2rayN/6.45")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(client_resp.status(), StatusCode::OK);
+    assert!(client_resp.headers().contains_key("subscription-userinfo"));
+    let client_ct = client_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(client_ct.contains("text/plain"));
+
+    let explicit_fmt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sub/tok_browser_test_123?format=base64")
+                .header(header::ACCEPT, "text/html")
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0.0.0")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(explicit_fmt_resp.status(), StatusCode::OK);
+    assert!(explicit_fmt_resp.headers().contains_key("subscription-userinfo"));
+
+    let portal_api_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/public/sub/tok_browser_test_123")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(portal_api_resp.status(), StatusCode::OK);
+    let portal_bytes = axum::body::to_bytes(portal_api_resp.into_body(), usize::MAX)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let portal: didvan_shared::PublicSubPortalData =
+        serde_json::from_slice(&portal_bytes).unwrap_or_else(|_| unreachable!());
+    assert_eq!(portal.username, "alice");
+    assert_eq!(portal.ip_limit, 3);
+    assert_eq!(portal.reset_strategy, "none");
+    assert_eq!(portal.online_nodes, 1);
+    assert!(portal.sub_url.ends_with("/sub/tok_browser_test_123"));
+}

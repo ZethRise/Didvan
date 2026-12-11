@@ -659,6 +659,9 @@ pub struct PublicSubPortalData {
     pub traffic_limit_bytes: i64,
     pub traffic_used_bytes: i64,
     pub expire_at: Option<DateTime<Utc>>,
+    pub ip_limit: i32,
+    pub reset_strategy: String,
+    pub online_nodes: u32,
     pub sub_url: String,
     pub uris: Vec<ShareUriItem>,
 }

@@ -478,6 +478,9 @@ export interface PublicSubPortalData {
   traffic_limit_bytes: number;
   traffic_used_bytes: number;
   expire_at: string | null;
+  ip_limit: number;
+  reset_strategy: string;
+  online_nodes: number;
   sub_url: string;
   uris: ShareUriItem[];
 }
@@ -558,7 +561,23 @@ export const proxyApi = {
   }) => apiFetch<SubscriptionProfile>("/subscriptions", { method: "POST", body: JSON.stringify(req) }),
   deleteSubscription: (id: string) => apiFetch<void>(`/subscriptions/${id}`, { method: "DELETE" }),
   subscriptionUris: (token: string) => apiFetch<ShareUriItem[]>(`/subscriptions/${token}/uris`),
-  publicPortal: (token: string) => apiFetch<PublicSubPortalData>(`/public/sub/${token}`),
+  publicPortal: async (token: string): Promise<PublicSubPortalData> => {
+    const resp = await fetch(`/api/v1/public/sub/${encodeURIComponent(token)}`, {
+      credentials: "omit",
+    });
+    if (!resp.ok) {
+      let message = `HTTP ${resp.status}`;
+      try {
+        const err = (await resp.json()) as { message?: string };
+        if (err.message) message = err.message;
+      } catch {
+        const txt = await resp.text();
+        if (txt) message = txt;
+      }
+      throw new Error(message);
+    }
+    return (await resp.json()) as PublicSubPortalData;
+  },
 };
 
 export interface UserRecord {

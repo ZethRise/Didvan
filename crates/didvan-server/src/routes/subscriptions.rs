@@ -21,6 +21,72 @@ pub struct SubFormatQuery {
     pub format: Option<String>,
 }
 
+const CLIENT_UA_MARKERS: &[&str] = &[
+    "v2ray",
+    "clash",
+    "mihomo",
+    "sing-box",
+    "sfa",
+    "sfi",
+    "sft",
+    "hiddify",
+    "nekobox",
+    "nekoray",
+    "shadowrocket",
+    "quantumult",
+    "stash",
+    "loon",
+    "surge",
+    "karing",
+    "streisand",
+    "v2box",
+    "foxray",
+    "happ",
+    "zurvan",
+    "curl",
+    "wget",
+    "httpie",
+    "go-http-client",
+    "python-requests",
+    "okhttp",
+];
+
+const BROWSER_UA_MARKERS: &[&str] = &[
+    "mozilla/",
+    "safari/",
+    "chrome/",
+    "firefox/",
+    "edg/",
+    "opr/",
+];
+
+pub fn is_browser_request(headers: &HeaderMap, query: &SubFormatQuery) -> bool {
+    if query
+        .format
+        .as_deref()
+        .is_some_and(|f| !f.trim().is_empty())
+    {
+        return false;
+    }
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !accept.contains("text/html") {
+        return false;
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if CLIENT_UA_MARKERS.iter().any(|m| ua.contains(m)) {
+        return false;
+    }
+    BROWSER_UA_MARKERS.iter().any(|m| ua.contains(m))
+}
+
 fn detect_local_ipv4() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
@@ -224,6 +290,18 @@ pub async fn public_portal_data(
         .filter(|s| !s.is_empty())
         .map_or_else(|| host.clone(), ToOwned::to_owned);
     let uris = build_fleet_share_uris(&host, &nodes, &sub, &inbounds, &bindings);
+    let reset_strategy = state
+        .db
+        .get_user_by_id(sub.id)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| "none".to_owned(), |u| u.reset_strategy);
+    let online_remote = nodes
+        .iter()
+        .filter(|n| !n.is_local && n.status == "online" && !is_non_public_host(&n.address))
+        .count();
+    let online_nodes = u32::try_from(online_remote.saturating_add(1)).unwrap_or(u32::MAX);
 
     Ok(Json(PublicSubPortalData {
         username: sub.username,
@@ -231,6 +309,9 @@ pub async fn public_portal_data(
         traffic_limit_bytes: sub.traffic_limit_bytes,
         traffic_used_bytes: sub.traffic_used_bytes,
         expire_at: sub.expire_at,
+        ip_limit: sub.ip_limit,
+        reset_strategy,
+        online_nodes,
         sub_url: format!("{scheme}://{full_host}/sub/{token}"),
         uris,
     }))
@@ -244,6 +325,9 @@ pub async fn public_sub_endpoint(
     Path(token): Path<String>,
     Query(query): Query<SubFormatQuery>,
 ) -> Result<Response, ApiError> {
+    if is_browser_request(&headers, &query) {
+        return Ok(crate::assets::serve_public_sub_html());
+    }
     let sub = state
         .db
         .get_subscription_by_token(&token)
@@ -308,4 +392,79 @@ pub async fn public_sub_endpoint(
     resp.headers_mut()
         .insert("profile-update-interval", HeaderValue::from_static("12"));
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req_headers(accept: Option<&str>, ua: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(a) = accept
+            && let Ok(v) = HeaderValue::from_str(a)
+        {
+            h.insert(header::ACCEPT, v);
+        }
+        if let Some(u) = ua
+            && let Ok(v) = HeaderValue::from_str(u)
+        {
+            h.insert(header::USER_AGENT, v);
+        }
+        h
+    }
+
+    #[test]
+    fn browser_ua_with_html_accept_renders_web_page() {
+        let h = req_headers(
+            Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            Some("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
+        );
+        assert!(is_browser_request(&h, &SubFormatQuery { format: None }));
+    }
+
+    #[test]
+    fn explicit_format_query_always_returns_subscription_payload() {
+        let h = req_headers(
+            Some("text/html,application/xhtml+xml"),
+            Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15"),
+        );
+        assert!(!is_browser_request(
+            &h,
+            &SubFormatQuery {
+                format: Some("base64".to_owned()),
+            },
+        ));
+        assert!(!is_browser_request(
+            &h,
+            &SubFormatQuery {
+                format: Some("clash".to_owned()),
+            },
+        ));
+    }
+
+    #[test]
+    fn proxy_clients_and_cli_tools_never_get_html() {
+        let clients = [
+            "v2rayN/6.45",
+            "ClashMeta/1.18.0",
+            "mihomo/1.19.0",
+            "sing-box 1.11.0",
+            "SFA/1.10.0",
+            "HiddifyNext/2.0.5",
+            "Shadowrocket/2091 CFNetwork/1404",
+            "Streisand/1.6",
+            "Zurvan/0.1.0",
+            "curl/8.9.1",
+            "Mozilla/5.0 HiddifyNext/2.0.5",
+        ];
+        for ua in clients {
+            let h = req_headers(Some("text/html,*/*"), Some(ua));
+            assert!(
+                !is_browser_request(&h, &SubFormatQuery { format: None }),
+                "client UA should not receive HTML: {ua}"
+            );
+        }
+        let no_html = req_headers(Some("*/*"), Some("Mozilla/5.0 Chrome/131.0.0.0"));
+        assert!(!is_browser_request(&no_html, &SubFormatQuery { format: None }));
+    }
 }

@@ -56,13 +56,28 @@ pub fn build_router(state: AppState) -> Router {
             ip_allowlist_middleware,
         ));
 
-    Router::new()
+    let mut root_router = Router::new()
         .route("/metrics", get(routes::ops::prometheus_metrics))
         .route("/sub/{token}", get(routes::subscriptions::public_sub_endpoint))
         .route(
+            "/api/v1/public/sub/{token}",
+            get(routes::subscriptions::public_portal_data),
+        )
+        .route("/assets/{*path}", get(assets::serve_public_asset))
+        .route("/logo.png", get(assets::serve_public_asset))
+        .route("/manifest.webmanifest", get(assets::serve_public_asset))
+        .route(
             "/.well-known/acme-challenge/{token}",
             get(routes::system::acme_challenge_handler),
-        )
+        );
+    if !prefix.is_empty() && prefix != "/" {
+        root_router = root_router.route(
+            &format!("{prefix}/api/v1/public/sub/{{token}}"),
+            get(routes::subscriptions::public_portal_data),
+        );
+    }
+
+    root_router
         .merge(panel_router)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())

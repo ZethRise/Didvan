@@ -109,10 +109,6 @@ pub fn api_router() -> Router<AppState> {
             "/subscriptions/{token}/uris",
             get(subscriptions::subscription_uris),
         )
-        .route(
-            "/public/sub/{token}",
-            get(subscriptions::public_portal_data),
-        )
         .route("/users", get(ops::list_users).post(ops::create_user))
         .route("/users/{id}", put(ops::update_user))
         .route("/users/{id}/bindings", get(ops::user_inbound_bindings))
