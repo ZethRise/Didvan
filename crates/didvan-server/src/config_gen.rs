@@ -16,7 +16,6 @@ pub fn bootstrap_default_zurvan_toml(api_url: &str) -> String {
         "[log]\nlevel = \"info\"\nformat = \"pretty\"\n\n\
          [api]\nrest_listen = \"{rest_listen}\"\n\n\
          [policy.system]\nstats_inbound_uplink = true\nstats_inbound_downlink = true\nstats_outbound_uplink = true\nstats_outbound_downlink = true\n\n\
-         [policy.levels.0]\nstats_user_uplink = true\nstats_user_downlink = true\n\n\
          [[inbounds]]\ntag = \"didvan-mixed-in\"\ntype = \"mixed\"\nlisten = \"127.0.0.1\"\nlisten_port = 10808\nsniff = true\n\n\
          [[outbounds]]\ntag = \"direct\"\ntype = \"direct\"\n\n\
          [[outbounds]]\ntag = \"block\"\ntype = \"block\"\n\n\
@@ -149,10 +148,6 @@ pub fn synthesize_zurvan_toml(
     let _ = writeln!(out, "stats_inbound_downlink = true");
     let _ = writeln!(out, "stats_outbound_uplink = true");
     let _ = writeln!(out, "stats_outbound_downlink = true\n");
-
-    let _ = writeln!(out, "[policy.levels.0]");
-    let _ = writeln!(out, "stats_user_uplink = true");
-    let _ = writeln!(out, "stats_user_downlink = true\n");
 
     write_dns_section(&mut out, dns);
 
